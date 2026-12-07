@@ -149,6 +149,8 @@ async function prune() {
   await q.prepare('DELETE FROM ingest_minutes WHERE bucket < ?').run(t - 48 * 3600000);
   await q.prepare('DELETE FROM agent_metrics WHERE ts < ?').run(t - config.retentionMetricsDays * 86400000);
   await q.prepare('DELETE FROM agent_containers WHERE ts < ?').run(t - config.retentionMetricsDays * 86400000);
+  // The inventory change log is history, not a metric: 90 days, whatever the metrics retention is.
+  await q.prepare('DELETE FROM agent_inventory_changes WHERE ts < ?').run(t - 90 * 86400000);
   await q.prepare('DELETE FROM maintenance_windows WHERE ends_at < ?').run(t - 30 * 86400000);
   await q.prepare('DELETE FROM synthetic_results WHERE ts < ?').run(t - config.retentionResultsDays * 86400000);
   // reputation_runs is a sample table and ages out with the rest of them.

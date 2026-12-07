@@ -4,6 +4,7 @@
 const express = require('express');
 const q = require('../db/shim');
 const { now, sha256, clampInt, isStr, httpError } = require('../util');
+const inventory = require('../lib/inventory');
 const sec = require('../security');
 const { resolveUserAgent } = require('../lib/useragent');
 const { getOrgSetting } = require('../db');
@@ -564,11 +565,122 @@ route({
   return { ok: true, stored: list.length };
 });
 
+/* The per-disk list an agent >= 0.5.0 sends, reduced to what is safe to store:
+ * at most 32 entries, each with a mount point and finite, positive sizes.
+ * Anything else is dropped rather than rejected — the same rule the scalar
+ * metrics follow (a junk value must not become a 400). */
+const MAX_AGENT_DISKS = 32;
+function agentDisks(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const d of raw) {
+    if (out.length >= MAX_AGENT_DISKS) break;
+    if (!d || typeof d !== 'object' || !isStr(d.mount, 255) || seen.has(d.mount)) continue;
+    if (!Number.isFinite(d.used) || !Number.isFinite(d.total) || d.total <= 0 || d.used < 0) continue;
+    seen.add(d.mount);
+    const inodes = Number.isFinite(d.inodesUsed) && Number.isFinite(d.inodesTotal)
+      && d.inodesTotal > 0 && d.inodesUsed >= 0;
+    out.push({
+      mount: d.mount,
+      device: isStr(d.device, 255) ? d.device : null,
+      fstype: isStr(d.fstype, 32) ? d.fstype : null,
+      readonly: d.readonly === true,
+      used: d.used, total: d.total,
+      inodesUsed: inodes ? d.inodesUsed : null,
+      inodesTotal: inodes ? d.inodesTotal : null,
+    });
+  }
+  return out;
+}
+
+function storedDisks(row) {
+  if (!row || !row.disks) return null;
+  try { const v = JSON.parse(row.disks); return Array.isArray(v) ? v : null; } catch { return null; }
+}
+
+/* How far back a previous sample may lie and still be "the state before".
+ * Long enough to span a reboot (the case where a volume fails to mount), short
+ * enough that a disk removed during a week of planned downtime is not news. */
+const DISK_PREV_MAX_AGE_MS = 24 * 3600 * 1000;
+// "Filling" compares against a sample about an hour old and projects forward.
+const DISK_TREND_MIN_MS = 60 * 60000;
+const DISK_TREND_MAX_MS = 90 * 60000;
+const DISK_FILLING_HOURS = 6;
+
+/* Every disk finding for one metrics sample, as a list of events to raise.
+ * Pure — it gets the current list, the previous sample's list and one about an
+ * hour old, and returns what is wrong. The four beyond "full":
+ *
+ *   host_disk_missing   a mount the previous sample had is gone. Raised on the
+ *                       TRANSITION only (the next sample's "previous" no
+ *                       longer has it), so it is one event, not one a minute.
+ *   host_disk_readonly  a mount that was writable is now read-only — what the
+ *                       kernel does to a filesystem after an I/O error. A
+ *                       mount that was ALWAYS read-only (an image) never fires.
+ *   host_disk_inodes_high  >= 90% of inodes used: free space, but no new file
+ *                       can be created.
+ *   host_disk_filling   at the last hour's growth the disk is full within
+ *                       DISK_FILLING_HOURS. Only below 90% — above it
+ *                       host_disk_high already says so.
+ *
+ * A read-only disk raises neither "full" nor "filling": it cannot grow, and a
+ * mounted image is full by design. */
+function diskFindings(name, disks, prev, hourAgo, hoursBetween) {
+  const out = [];
+  const where = (d) => (d.mount === '/' ? '' : ` (${d.mount})`);
+  const prevBy = new Map((prev || []).map((d) => [d.mount, d]));
+  const hourBy = new Map((hourAgo || []).map((d) => [d.mount, d]));
+  const nowMounts = new Set(disks.map((d) => d.mount));
+
+  for (const d of disks) {
+    const usedFrac = d.used / d.total;
+    if (!d.readonly && usedFrac >= 0.9) {
+      // The root filesystem keeps NO target, so its dedupe key is the one an
+      // agent older than the disks list raised — an open host_disk_high does
+      // not fork into a second event the day the agent updates.
+      out.push({ name: 'host_disk_high', severity: 75, ...(d.mount === '/' ? {} : { target: d.mount }),
+        description: `host_disk_high ${Math.round(usedFrac * 100)}% on ${name}${where(d)}` });
+    }
+    const p = prevBy.get(d.mount);
+    if (d.readonly && p && p.readonly === false) {
+      out.push({ name: 'host_disk_readonly', severity: 85, target: d.mount,
+        description: `host_disk_readonly ${d.mount} on ${name} was writable and is now read-only` });
+    }
+    if (d.inodesTotal && d.inodesUsed / d.inodesTotal >= 0.9) {
+      out.push({ name: 'host_disk_inodes_high', severity: 75, target: d.mount,
+        description: `host_disk_inodes_high ${Math.round((d.inodesUsed / d.inodesTotal) * 100)}% of inodes used on ${name}${where(d)}` });
+    }
+    const h = hourBy.get(d.mount);
+    if (!d.readonly && usedFrac < 0.9 && h && Number.isFinite(h.used) && h.total === d.total
+        && hoursBetween > 0 && d.used > h.used) {
+      const perHour = (d.used - h.used) / hoursBetween;
+      const hoursLeft = (d.total - d.used) / perHour;
+      if (hoursLeft < DISK_FILLING_HOURS) {
+        out.push({ name: 'host_disk_filling', severity: 70, target: d.mount,
+          description: `host_disk_filling ${d.mount} on ${name} is ${Math.round(usedFrac * 100)}% full and at `
+            + `the last hour's growth runs full in about ${Math.max(1, Math.round(hoursLeft))} h` });
+      }
+    }
+  }
+  for (const p of prev || []) {
+    if (!nowMounts.has(p.mount)) {
+      out.push({ name: 'host_disk_missing', severity: 80, target: p.mount,
+        description: `host_disk_missing ${p.mount} on ${name} was reported before and is gone` });
+    }
+  }
+  return out;
+}
+
 route({
   method: 'post', path: '/agents/metrics',
   summary: 'Host metrics from the agent',
-  description: 'cpu, load, memory and disk. Values that are not finite numbers are stored as null; a disk at '
-    + '>= 90% raises a host_disk_high event.',
+  description: 'cpu, load, memory and disk. Values that are not finite numbers are stored as null. `disks` '
+    + '(agent >= 0.5.0) lists every local disk as { mount, device, fstype, readonly, used, total, inodesUsed, '
+    + 'inodesTotal }, sizes in bytes. Per disk the server raises host_disk_high (>= 90% full), '
+    + 'host_disk_inodes_high (>= 90% of inodes), host_disk_filling (full within 6 h at the last hour\'s growth), '
+    + 'host_disk_readonly (was writable, now read-only) and host_disk_missing (reported before, gone now), each '
+    + 'with the mount point as the event target (host_disk_high on / has none).',
   tags: ['Agents'], auth: 'agentToken',
   middleware: [requireAgentToken],
   body: S.AgentMetricsBody,
@@ -577,13 +689,16 @@ route({
   const m = req.body || {};
   const num = (v) => (Number.isFinite(v) ? v : null);
   const minute = Math.floor(now() / 60000) * 60000;
+  const disks = agentDisks(m.disks);
   await q.prepare(`INSERT INTO agent_metrics (agent_id, ts, cpu_pct, load1, mem_used, mem_total,
-      disk_used, disk_total, net_rx, net_tx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      disk_used, disk_total, net_rx, net_tx, disks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(agent_id, ts) DO UPDATE SET cpu_pct = excluded.cpu_pct, load1 = excluded.load1,
       mem_used = excluded.mem_used, mem_total = excluded.mem_total, disk_used = excluded.disk_used,
-      disk_total = excluded.disk_total, net_rx = excluded.net_rx, net_tx = excluded.net_tx`)
+      disk_total = excluded.disk_total, net_rx = excluded.net_rx, net_tx = excluded.net_tx,
+      disks = excluded.disks`)
     .run(req.agent.id, minute, num(m.cpuPct), num(m.load1), num(m.memUsed), num(m.memTotal),
-      num(m.diskUsed), num(m.diskTotal), num(m.netRx), num(m.netTx));
+      num(m.diskUsed), num(m.diskTotal), num(m.netRx), num(m.netTx),
+      disks.length ? JSON.stringify(disks) : null);
   await q.prepare('UPDATE agents SET last_seen_at = ? WHERE id = ?').run(now(), req.agent.id);
 
   // threshold events from agent metrics
@@ -598,12 +713,60 @@ route({
     await pipeline.ingestEvent({ name: 'host_mem_high', device: name, severity: 70,
       description: `host_mem_high ${Math.round((m.memUsed / m.memTotal) * 100)}% on ${name}` }, 'agents', false, org);
   }
-  if (Number.isFinite(m.diskUsed) && Number.isFinite(m.diskTotal) && m.diskTotal > 0 &&
+  if (disks.length) {
+    /* Two reads, both on the (agent_id, ts) primary key: the sample before
+     * this minute, and one about an hour old for the growth trend. */
+    const prevRow = await q.prepare(`SELECT ts, disks FROM agent_metrics
+      WHERE agent_id = ? AND ts < ? AND ts >= ? AND disks IS NOT NULL ORDER BY ts DESC LIMIT 1`)
+      .get(req.agent.id, minute, minute - DISK_PREV_MAX_AGE_MS);
+    const hourRow = await q.prepare(`SELECT ts, disks FROM agent_metrics
+      WHERE agent_id = ? AND ts <= ? AND ts >= ? AND disks IS NOT NULL ORDER BY ts DESC LIMIT 1`)
+      .get(req.agent.id, minute - DISK_TREND_MIN_MS, minute - DISK_TREND_MAX_MS);
+    const findings = diskFindings(name, disks, storedDisks(prevRow), storedDisks(hourRow),
+      hourRow ? (minute - Number(hourRow.ts)) / 3600000 : 0);
+    for (const f of findings) {
+      await pipeline.ingestEvent({ ...f, device: name }, 'agents', false, org);
+    }
+  } else if (Number.isFinite(m.diskUsed) && Number.isFinite(m.diskTotal) && m.diskTotal > 0 &&
       m.diskUsed / m.diskTotal >= 0.9) {
+    // An agent older than 0.5.0 reports one filesystem and no list.
     await pipeline.ingestEvent({ name: 'host_disk_high', device: name, severity: 75,
       description: `host_disk_high ${Math.round((m.diskUsed / m.diskTotal) * 100)}% on ${name}` }, 'agents', false, org);
   }
   return { ok: true };
+});
+
+// Host inventory: open ports, OS, packages, services. Stored as one snapshot per
+// agent and diffed against the previous one; a listener another machine could
+// reach that opened or closed raises an event, everything else is change log.
+route({
+  method: 'post', path: '/agents/inventory',
+  summary: 'Host inventory from the agent',
+  description: 'Open ports, OS, installed packages and running services (agent >= 0.6.0). Each report is diffed '
+    + 'against the previous snapshot into a change log. A listener on a non-loopback address below the '
+    + 'ephemeral range that appears raises host_port_opened, one that disappears host_port_closed — never on '
+    + 'the first report, which is the baseline. The package list is sent only when its hash changed; '
+    + 'needPackages asks for it when the server holds none for that hash.',
+  tags: ['Agents'], auth: 'agentToken',
+  middleware: [requireAgentToken],
+  body: S.AgentInventoryBody,
+  responses: { 200: S.AgentInventoryResult },
+}, async ({ req }) => {
+  const { changes, needPackages } = await inventory.store(req.agent.id, req.body);
+  // Outside the storing transaction, like container_down: ingestEvent fans out
+  // to the alert channels and must not hold a write transaction while it does.
+  for (const c of changes) {
+    if ((c.kind !== 'port_opened' && c.kind !== 'port_closed') || !inventory.alertable(c.port)) continue;
+    const opened = c.kind === 'port_opened';
+    const who = c.port.process ? ` (${c.port.process})` : '';
+    await pipeline.ingestEvent({
+      name: opened ? 'host_port_opened' : 'host_port_closed', device: req.agent.name, target: c.name,
+      severity: opened ? 60 : 45,
+      description: `${opened ? 'host_port_opened' : 'host_port_closed'} ${c.port.proto} ${c.port.addr}:${c.port.port}${who} `
+        + `on ${req.agent.name} ${opened ? 'is listening and was not before' : 'was listening and no longer is'}`,
+    }, 'agents', false, req.agent.org_id);
+  }
+  return { ok: true, needPackages };
 });
 
 // Agents can also ship logs with their token (no separate API key needed).

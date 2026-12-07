@@ -140,6 +140,18 @@ const AgentContainersResult = z.object({ ok: z.literal(true), stored: z.number()
 const AgentMetricsBody = z.looseObject({})
   .describe('Host metrics snapshot (cpu, load, memory, disk). Unparseable values are stored as null.');
 
+/* Loose on purpose, like the metrics body: the handler sanitises every part and
+ * drops what it cannot use, so a newer agent with an extra field or an odd
+ * entry is stored as far as it is understood instead of becoming a 400. */
+const AgentInventoryBody = z.looseObject({})
+  .describe('Host inventory: { os, ports, services, packageManager, packagesHash, packages? }. '
+    + '`packages` ([[name, version]]) is only sent when its hash changed.');
+
+const AgentInventoryResult = z.object({
+  ok: z.literal(true),
+  needPackages: z.boolean().describe('The server has no package list for this hash — send it next time.'),
+});
+
 const AgentLogsBody = z.object({
   logs: z.array(LogEntry).describe('Max 500 entries per batch.'),
 }).loose();
@@ -177,6 +189,6 @@ module.exports = {
   IngestEventBody, IngestWebhookBody, OkResponse,
   OtlpLogsBody, OtlpTracesBody, OtlpTracesResult, OtlpMetricsResult, SentryBody,
   AgentHeartbeatBody, AgentHeartbeatResult, AgentContainersBody, AgentContainersResult,
-  AgentMetricsBody, AgentLogsBody,
+  AgentMetricsBody, AgentLogsBody, AgentInventoryBody, AgentInventoryResult,
   SyntheticCheck, SyntheticChecksResult, SyntheticReportBody, SyntheticReportResult,
 };

@@ -310,7 +310,15 @@ async function main() {
 
   // ── 4. the same sweep with rows in the tables ─────────────────────────────
   // An empty list hides a wrong element schema completely.
-  await sweep(sess, 'populated');
+  //
+  // On its own session, for the reason the deletes below spell out: the sweep
+  // costs one request per registered GET, the limiter's burst is 60 per
+  // session, and the first sweep plus the lifecycles have spent most of it. It
+  // ran out here the day the 27th sweepable route was registered — the last two
+  // GETs of this sweep answered 429, which reads exactly like a broken schema.
+  const sweepSess = await login();
+  chk('a fresh session signs in for the second sweep', !!sweepSess.cookie);
+  await sweep(sweepSess, 'populated');
 
   // ── 5. the deletes, last ──────────────────────────────────────────────────
   //

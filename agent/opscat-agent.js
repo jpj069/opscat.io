@@ -16,8 +16,11 @@
  *   --logs              ship journald logs to /v1/agents/logs
  *   --probe             run synthetic checks (needs OPSCAT_PROBE_KEY)
  *   --interval <sec>    metrics/heartbeat interval (default 60)
- *   --disk-path <path>  filesystem to report disk usage for (default /)
+ *   --disk-path <path>  only report these filesystems (comma-separated mount
+ *                       points). Default: every local disk on the host.
+ *   --no-inventory      do not report open ports, OS, packages and services
  *   --dry-run           collect metrics once, print JSON, exit 0
+ *   --dry-run --inventory   print the inventory instead of the metrics
  *   --help              show usage
  *
  * Requires Node >= 18 (global fetch, AbortController).
@@ -30,7 +33,7 @@ const dns = require('dns');
 const { execFile, spawn } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.4.1';
+const VERSION = '0.6.0';
 const HTTP_TIMEOUT_MS = 10000;
 const LOG_QUEUE_CAP = 2000;
 const LOG_BATCH = 100;
@@ -72,7 +75,7 @@ function parseArgs(argv) {
       const key = a.slice(2);
       const next = argv[i + 1];
       // boolean flags
-      if (['logs', 'probe', 'dry-run', 'help', 'no-auto-update'].includes(key)) { out[key] = true; continue; }
+      if (['logs', 'probe', 'dry-run', 'help', 'no-auto-update', 'inventory', 'no-inventory'].includes(key)) { out[key] = true; continue; }
       if (next !== undefined && !next.startsWith('--')) { out[key] = next; i++; }
       else out[key] = true;
     } else {
@@ -91,7 +94,12 @@ const cfg = {
   token: args.token || process.env.OPSCAT_AGENT_TOKEN || '',
   probeKey: args['probe-key'] || process.env.OPSCAT_PROBE_KEY || '',
   interval: Math.max(5, parseInt(args.interval, 10) || 60),
-  diskPath: args['disk-path'] || '/',
+  /* Explicit mount points to report, or null = discover every local disk.
+   * The default used to be '/', which left a data volume mounted elsewhere
+   * unmonitored — the one disk on a box that actually fills up. */
+  diskPaths: args['disk-path']
+    ? String(args['disk-path']).split(',').map((p) => p.trim()).filter(Boolean)
+    : null,
   logs: !!args.logs,
   probe: !!args.probe,
   /* How many checks may be in flight at once. The old loop was strictly
@@ -108,6 +116,8 @@ const cfg = {
   concurrency: Math.max(1, Math.min(64,
     parseInt(args.concurrency || process.env.OPSCAT_PROBE_CONCURRENCY, 10) || PROBE_CONCURRENCY)),
   dryRun: !!args['dry-run'],
+  inventory: args['no-inventory'] !== true,
+  dryRunInventory: !!args.inventory,
 };
 
 // --- logging (never leak secrets) ------------------------------------------
@@ -232,29 +242,124 @@ function netCounters() {
   return { netRx, netTx };
 }
 
-function diskInfo(path) {
+/* Filesystem types that are a real, local disk. Everything else in
+ * /proc/mounts is either virtual (tmpfs, proc, overlay, squashfs …) or a
+ * network mount (nfs, cifs) — and `df` on a hung network mount blocks, so those
+ * are only ever reported when named explicitly with --disk-path. vfat is left
+ * out on purpose: on a server it is the EFI partition, which never fills. */
+const DISK_FSTYPES = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'jfs',
+  'reiserfs', 'bcachefs', 'ntfs', 'ntfs3', 'exfat']);
+const MAX_DISKS = 16;
+
+// /proc/mounts escapes space, tab, newline and backslash as octal (\040 …).
+function unescapeMount(s) {
+  return s.replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+}
+
+/* Every local disk, once. One device is often mounted several times (bind
+ * mounts, btrfs subvolumes), and reporting each would raise the same alert N
+ * times — so keep one mount point per device: a writable mount before a
+ * read-only one, then '/' if it is one of them, else the shortest path.
+ *
+ * A read-only mount IS reported, flagged `readonly`. The server needs it: a
+ * filesystem the kernel remounted read-only after an I/O error looks exactly
+ * like this, and it can only tell "broke just now" from "a mounted image,
+ * read-only by design" by having seen the same mount writable before.
+ * Returns [] when /proc/mounts is unreadable (not Linux). */
+function discoverMounts() {
+  let text;
+  try { text = fs.readFileSync('/proc/mounts', 'utf8'); } catch (e) { return []; }
+  const byDevice = new Map();
+  for (const line of text.split('\n')) {
+    const cols = line.split(' ');
+    if (cols.length < 4 || !DISK_FSTYPES.has(cols[2])) continue;
+    const readonly = cols[3].split(',').includes('ro');
+    const device = unescapeMount(cols[0]);
+    const mount = unescapeMount(cols[1]);
+    const cur = byDevice.get(device);
+    const better = !cur
+      || (cur.readonly && !readonly)
+      || (cur.readonly === readonly
+        && (mount === '/' || (cur.mount !== '/' && mount.length < cur.mount.length)));
+    if (better) byDevice.set(device, { mount, device, fstype: cols[2], readonly });
+  }
+  return [...byDevice.values()]
+    .sort((a, b) => (a.mount === '/' ? -1 : b.mount === '/' ? 1 : a.mount.localeCompare(b.mount)))
+    .slice(0, MAX_DISKS);
+}
+
+// `df <flag> <mount>` → the numbers of its last line, or null.
+function dfRow(flag, mount) {
   return new Promise((resolve) => {
-    execFile('df', ['-kP', path], { timeout: 5000 }, (err, stdout) => {
-      if (err || !stdout) return resolve({ diskUsed: 0, diskTotal: 0 });
+    execFile('df', [flag, mount], { timeout: 5000 }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
       const lines = stdout.trim().split('\n');
       const cols = lines[lines.length - 1].trim().split(/\s+/);
       // df -kP: Filesystem 1024-blocks Used Available Capacity Mounted-on
-      const blocks = Number(cols[1]);
+      // df -iP: Filesystem Inodes      IUsed IFree     IUse%    Mounted-on
+      const total = Number(cols[1]);
       const used = Number(cols[2]);
-      resolve({
-        diskTotal: Number.isFinite(blocks) ? blocks * 1024 : 0,
-        diskUsed: Number.isFinite(used) ? used * 1024 : 0,
-      });
+      if (!Number.isFinite(total) || !Number.isFinite(used)) return resolve(null);
+      resolve({ device: cols[0], total, used });
     });
   });
 }
 
+/* The last good reading per mount. `df` has a 5 s timeout, and on a box under
+ * heavy I/O it can miss it for one cycle. Dropping the disk from that one
+ * report would read, on the server, as "the disk is gone" — the loudest disk
+ * alert there is. So a failed reading is bridged with the previous one for a
+ * few cycles; a disk that stays unreadable longer than that IS a finding. */
+const lastGoodDisk = new Map();
+const DISK_BRIDGE_CYCLES = 3;
+
+/* One entry per disk: { mount, device, fstype, readonly, used, total,
+ * inodesUsed, inodesTotal } — sizes in bytes. Inodes are null where the
+ * filesystem does not count them (btrfs reports 0). */
+async function collectDisks() {
+  const explicit = cfg.diskPaths;
+  let targets = explicit
+    ? explicit.slice(0, MAX_DISKS).map((mount) => ({ mount, device: null, fstype: null, readonly: false }))
+    : discoverMounts();
+  if (!targets.length) targets = [{ mount: '/', device: null, fstype: null, readonly: false }];
+  const read = await Promise.all(targets.map(async (t) => {
+    const [space, inodes] = await Promise.all([dfRow('-kP', t.mount), dfRow('-iP', t.mount)]);
+    return { t, space, inodes };
+  }));
+  const out = [];
+  for (const { t, space, inodes } of read) {
+    let disk = null;
+    if (space && space.total > 0) {
+      disk = {
+        mount: t.mount, device: t.device || space.device, fstype: t.fstype, readonly: !!t.readonly,
+        used: space.used * 1024, total: space.total * 1024,
+        inodesUsed: inodes && inodes.total > 0 ? inodes.used : null,
+        inodesTotal: inodes && inodes.total > 0 ? inodes.total : null,
+      };
+      lastGoodDisk.set(t.mount, { disk, misses: 0 });
+    } else {
+      const prev = lastGoodDisk.get(t.mount);
+      if (prev && prev.misses < DISK_BRIDGE_CYCLES) {
+        prev.misses += 1;
+        disk = { ...prev.disk, readonly: !!t.readonly };
+      }
+    }
+    if (disk) out.push(disk);
+  }
+  return out;
+}
+
 async function collectMetrics() {
   const cpuP = cpuPercent();          // takes ~1s
-  const diskP = diskInfo(cfg.diskPath);
+  const diskP = collectDisks();
   const cpuPct = await cpuP;
   const { memUsed, memTotal } = memInfo();
-  const { diskUsed, diskTotal } = await diskP;
+  const disks = await diskP;
+  /* diskUsed/diskTotal stay in the payload for servers older than the `disks`
+   * list: the root filesystem, or the first disk when '/' is not reported. */
+  const primary = disks.find((d) => d.mount === '/') || disks[0];
+  const diskUsed = primary ? primary.used : 0;
+  const diskTotal = primary ? primary.total : 0;
   const { netRx, netTx } = netCounters();
   return {
     cpuPct,
@@ -263,6 +368,7 @@ async function collectMetrics() {
     memTotal,
     diskUsed,
     diskTotal,
+    disks,
     netRx,
     netTx,
   };
@@ -347,6 +453,180 @@ async function collectContainers() {
   return Array.from(byName.values());
 }
 
+// --- inventory: open ports, OS, packages, services ---------------------------
+/* What is on this box, as opposed to how it is doing: which ports listen, which
+ * OS and packages are installed, which services run. It changes rarely, so it
+ * is collected every INVENTORY_EVERY_MS rather than every tick, and the package
+ * list — a few thousand lines — travels only when its hash changed.
+ *
+ * Every part is independent and null means NOT KNOWN (the tool is missing),
+ * which the server must not read as "nothing is listening / installed". */
+const INVENTORY_EVERY_MS = 10 * 60 * 1000;
+const crypto = require('crypto');
+
+function execBig(cmd, args, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+      resolve({ err, stdout: String(stdout || '') });
+    });
+  });
+}
+
+function osInfo() {
+  const out = { id: null, versionId: null, name: null, kernel: os.release(), arch: os.arch() };
+  try {
+    for (const line of fs.readFileSync('/etc/os-release', 'utf8').split('\n')) {
+      const m = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+      if (!m) continue;
+      const v = m[2].replace(/^["']|["']$/g, '');
+      if (m[1] === 'ID') out.id = v;
+      else if (m[1] === 'VERSION_ID') out.versionId = v;
+      else if (m[1] === 'PRETTY_NAME') out.name = v;
+    }
+  } catch (e) { /* not a systemd-era distro */ }
+  return out;
+}
+
+/* `ss -Hlntup`, one listener per (proto, addr, port):
+ *   tcp LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=6),…)
+ *   udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",…))
+ * The process name needs root; without it the column is simply absent. */
+function parseListeners(text) {
+  const seen = new Map();
+  for (const line of text.split('\n')) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5 || (cols[0] !== 'tcp' && cols[0] !== 'udp')) continue;
+    const local = cols[4];
+    const i = local.lastIndexOf(':');
+    if (i < 0) continue;
+    const port = parseInt(local.slice(i + 1), 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    const addr = local.slice(0, i).replace(/%.*$/, '').replace(/^\[|\]$/g, '') || '*';
+    const pm = /users:\(\("([^"]+)"/.exec(line);
+    const key = `${cols[0]}/${addr}:${port}`;
+    if (!seen.has(key)) seen.set(key, { proto: cols[0], addr, port, process: pm ? pm[1] : null });
+  }
+  return [...seen.values()].sort((a, b) => a.port - b.port || a.proto.localeCompare(b.proto)
+    || a.addr.localeCompare(b.addr));
+}
+
+/* Without `ss` (a minimal container), /proc/net still lists the sockets —
+ * minus the process name. Addresses are hex, each 32-bit word in host byte
+ * order, so the four bytes of a word are read back to front. */
+function hexAddr(hex) {
+  const word = (w) => [6, 4, 2, 0].map((i) => parseInt(w.slice(i, i + 2), 16));
+  if (hex.length === 8) return word(hex).join('.');
+  const bytes = [0, 8, 16, 24].flatMap((o) => word(hex.slice(o, o + 8)));
+  if (bytes.every((b) => b === 0)) return '::';
+  if (bytes.slice(0, 15).every((b) => b === 0) && bytes[15] === 1) return '::1';
+  const groups = [];
+  for (let i = 0; i < 16; i += 2) groups.push(((bytes[i] << 8) | bytes[i + 1]).toString(16));
+  return groups.join(':');
+}
+function procListeners() {
+  const seen = new Map();
+  // TCP: state 0A is LISTEN. UDP has no listen state — every bound socket counts.
+  const files = [['tcp', '/proc/net/tcp', '0A'], ['tcp', '/proc/net/tcp6', '0A'],
+    ['udp', '/proc/net/udp', null], ['udp', '/proc/net/udp6', null]];
+  let any = false;
+  for (const [proto, file, state] of files) {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (e) { continue; }
+    any = true;
+    for (const line of text.split('\n').slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 4 || (state && cols[3] !== state)) continue;
+      const i = cols[1].lastIndexOf(':');
+      const port = parseInt(cols[1].slice(i + 1), 16);
+      if (!Number.isInteger(port) || port < 1) continue;
+      const addr = hexAddr(cols[1].slice(0, i));
+      const key = `${proto}/${addr}:${port}`;
+      if (!seen.has(key)) seen.set(key, { proto, addr, port, process: null });
+    }
+  }
+  if (!any) return null;
+  return [...seen.values()].sort((x, y) => x.port - y.port || x.proto.localeCompare(y.proto)
+    || x.addr.localeCompare(y.addr));
+}
+
+async function collectListeners() {
+  const r = await execBig('ss', ['-Hlntup'], 10000);
+  return r.err ? procListeners() : parseListeners(r.stdout);
+}
+
+/* Installed packages as [name, version] pairs, from whichever package manager
+ * the distro has. Only what the package manager knows — software unpacked by
+ * hand or pulled in by npm/pip is not in here, and saying so beats guessing. */
+async function collectPackages() {
+  let manager = null;
+  let list = [];
+  const dpkg = await execBig('dpkg-query', ['-W', '-f', '${db:Status-Abbrev}\t${Package}\t${Version}\n'], 20000);
+  if (!dpkg.err && dpkg.stdout) {
+    manager = 'dpkg';
+    for (const line of dpkg.stdout.split('\n')) {
+      const c = line.split('\t');
+      if (c.length === 3 && c[0].startsWith('ii')) list.push([c[1], c[2]]);
+    }
+  } else {
+    const rpm = await execBig('rpm', ['-qa', '--qf', '%{NAME}\t%{VERSION}-%{RELEASE}\n'], 30000);
+    if (!rpm.err && rpm.stdout) {
+      manager = 'rpm';
+      for (const line of rpm.stdout.split('\n')) {
+        const c = line.split('\t');
+        if (c.length === 2 && c[0]) list.push([c[0], c[1]]);
+      }
+    } else {
+      const apk = await execBig('apk', ['info', '-v'], 20000);
+      if (!apk.err && apk.stdout) {
+        manager = 'apk';
+        for (const line of apk.stdout.split('\n')) {
+          const m = /^(.+)-(\d[^-]*-r\d+)$/.exec(line.trim());
+          if (m) list.push([m[1], m[2]]);
+        }
+      }
+    }
+  }
+  if (!manager) return null;
+  list = list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const hash = crypto.createHash('sha256').update(list.map((p) => p.join('=')).join('\n')).digest('hex');
+  return { manager, hash, list };
+}
+
+async function collectServices() {
+  const r = await execBig('systemctl', ['list-units', '--type=service', '--state=running',
+    '--no-legend', '--plain', '--no-pager'], 10000);
+  if (r.err) return null;
+  return r.stdout.split('\n').map((l) => l.trim().split(/\s+/)[0]).filter(Boolean)
+    .map((u) => u.replace(/\.service$/, '')).sort();
+}
+
+async function collectInventory() {
+  const [ports, packages, services] = await Promise.all([collectListeners(), collectPackages(), collectServices()]);
+  return { os: osInfo(), ports, services, packages };
+}
+
+/* The package list is sent when its hash differs from the last one the server
+ * confirmed. The server can also ask for it (`needPackages`) — it has no copy
+ * after a fresh install or a restore — and gets it on the next round. */
+let lastInventoryAt = 0;
+let confirmedPackagesHash = null;
+async function reportInventory() {
+  if (!cfg.inventory || Date.now() - lastInventoryAt < INVENTORY_EVERY_MS) return;
+  lastInventoryAt = Date.now();
+  const inv = await collectInventory();
+  const pk = inv.packages;
+  const sendList = pk && pk.hash !== confirmedPackagesHash;
+  const res = await safePost('/v1/agents/inventory', cfg.token, {
+    os: inv.os, ports: inv.ports, services: inv.services,
+    packageManager: pk ? pk.manager : null,
+    packagesHash: pk ? pk.hash : null,
+    ...(sendList ? { packages: pk.list } : {}),
+  }, 'inventory');
+  if (!res) { lastInventoryAt = 0; return; }       // try again next tick
+  confirmedPackagesHash = res.needPackages ? null : (pk ? pk.hash : null);
+  if (res.needPackages) lastInventoryAt = 0;
+}
+
 // --- heartbeat + metrics tick ----------------------------------------------
 async function tick() {
   const hb = await safePost('/v1/agents/heartbeat', cfg.token, {
@@ -363,6 +643,8 @@ async function tick() {
   if (containers && containers.length) {
     await safePost('/v1/agents/containers', cfg.token, { containers }, 'containers');
   }
+
+  await reportInventory();
 }
 
 // --- log shipping (journald) -----------------------------------------------
@@ -730,8 +1012,11 @@ function printHelp() {
     '  --concurrency <n>    checks in flight at once (default 16, max 64)',
     '  --no-auto-update     do not replace this script when the server has a newer one',
     '  --interval <sec>     metrics/heartbeat interval (default 60)',
-    '  --disk-path <path>   filesystem to report disk usage for (default /)',
+    '  --disk-path <paths>  only report these mount points (comma-separated);',
+    '                       default: every local disk on the host',
+    '  --no-inventory       do not report open ports, OS, packages and services',
     '  --dry-run            collect metrics once, print JSON, exit',
+    '  --dry-run --inventory  print the inventory instead of the metrics',
     '  --help               show this help',
     '',
   ].join('\n'));
@@ -740,7 +1025,7 @@ function printHelp() {
 async function main() {
   // dry-run: collect metrics once and print them, no network needed
   if (cfg.dryRun) {
-    const metrics = await collectMetrics();
+    const metrics = cfg.dryRunInventory ? await collectInventory() : await collectMetrics();
     // Print and let the event loop drain naturally — calling process.exit()
     // here can truncate stdout when it is a pipe.
     process.stdout.write(JSON.stringify(metrics, null, 2) + '\n');

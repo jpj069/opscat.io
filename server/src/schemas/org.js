@@ -46,7 +46,62 @@ const NotFoundText = z.string()
   .describe('`not found` — the organisation has uploaded no avatar. Its default is initials, '
     + 'derived by the caller rather than rendered here.');
 
+/* ── Host inventory (agent >= 0.6.0) ───────────────────────────────────── */
+
+const AgentIdParam = z.object({ id: z.string().regex(/^\d+$/).describe('Agent id.') });
+
+const InventoryQuery = z.object({
+  q: z.string().max(200).optional().describe('Only packages whose name contains this text (case-insensitive).'),
+}).loose();
+
+const InventoryResponse = z.object({
+  inventory: z.object({
+    ts: z.number().describe('When the agent last reported, epoch ms.'),
+    os: z.object({
+      id: z.string().nullable(), versionId: z.string().nullable(), name: z.string().nullable(),
+      kernel: z.string().nullable(), arch: z.string().nullable(),
+    }).nullable(),
+    ports: z.array(z.object({
+      proto: z.string(), addr: z.string(), port: z.number().int(), process: z.string().nullable(),
+    })).nullable().describe('Listening sockets. null = not known (the host has no way to list them), not "none".'),
+    services: z.array(z.string()).nullable().describe('Running systemd services. null = not known.'),
+    packageManager: z.string().nullable(),
+    packageCount: z.number().int().nullable(),
+    packages: z.array(z.object({ name: z.string(), version: z.string() })).nullable()
+      .describe('Installed packages, filtered by `q`. null = not known.'),
+  }).nullable().describe('null = this agent has never reported an inventory (older than 0.6.0, or --no-inventory).'),
+});
+
+const InventoryChangesQuery = z.object({
+  days: z.string().optional().describe('Look-back window in days, 1-90. Default 7.'),
+}).loose();
+
+const InventoryChangesResponse = z.array(z.object({
+  ts: z.number(),
+  kind: z.string().describe('port_opened | port_closed | package_added | package_removed | package_changed | '
+    + 'service_started | service_stopped | os_changed'),
+  name: z.string(),
+  oldValue: z.string().nullable(),
+  newValue: z.string().nullable(),
+})).describe('Differences between consecutive inventory snapshots, newest first. Kept 90 days.');
+
+const InventorySearchQuery = z.object({
+  package: z.string().max(200).optional().describe('Substring of a package name (case-insensitive).'),
+  port: z.string().optional().describe('A listening port number.'),
+}).loose();
+
+const InventorySearchResponse = z.object({
+  matches: z.array(z.object({
+    agentId: z.number(), agent: z.string(), kind: z.enum(['package', 'port']),
+    name: z.string().describe('Package name, or proto/addr:port for a listener.'),
+    version: z.string().nullable().describe('Package version, or the listening process for a port.'),
+  })),
+  truncated: z.boolean(),
+}).describe('Which of the organisation\'s hosts have a package or listen on a port. Empty when neither is given.');
+
 module.exports = {
+  AgentIdParam, InventoryQuery, InventoryResponse, InventoryChangesQuery, InventoryChangesResponse,
+  InventorySearchQuery, InventorySearchResponse,
   ErrorResponse, OrgAvatarUploadBody, OrgAvatarResponse, OrgAvatarParam,
   OrgAvatarBinary, NotFoundText,
 };

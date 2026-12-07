@@ -64,6 +64,13 @@ read-only credential does not see the write tools at all — they are absent fro
   public status page.
 - `opscat_list_infrastructure` — agents, SNMP targets and heartbeats with
   last-seen times.
+- `opscat_get_agent_metrics` — recent CPU, load, memory and disk for one host,
+  with every local disk listed separately.
+- `opscat_get_agent_inventory` — what is ON a host: OS, open ports with the
+  owning process, running services, installed packages (`package: "openssl"`
+  to filter) and what changed recently.
+- `opscat_find_software` — which hosts have a package installed and in which
+  version, or which hosts listen on a port.
 - `opscat_list_vendors` — third-party providers whose status pages OpsCat tracks;
   `onlyDisrupted: true` for the supply-chain problem list.
 

@@ -27,6 +27,7 @@ const plans = require('../plans');
 const { validateSshKey, parseCidrs } = require('../lib/sshaccess');
 const { validateUserAgent } = require('../lib/useragent');
 const invites = require('../lib/invites');
+const inventory = require('../lib/inventory');
 
 const router = express.Router();
 router.use(sec.requireSession);
@@ -1265,6 +1266,10 @@ router.delete('/snmp/targets/:id', sec.requireRole('lead'), async (req, res) => 
 });
 
 // ---- agents management ----
+function parseDisks(text) {
+  if (!text) return null;
+  try { const v = JSON.parse(text); return Array.isArray(v) ? v : null; } catch { return null; }
+}
 router.get('/agents', async (req, res) => {
   const t = now();
   res.json((await q.prepare(`SELECT id, name, grp, hostname, platform, version, active, auto_update,
@@ -1310,9 +1315,70 @@ router.get('/agents/:id/metrics', async (req, res) => {
   const agent = await q.prepare('SELECT id FROM agents WHERE id = ? AND org_id = ?').get(req.params.id, req.orgId);
   if (!agent) return httpError(res, 404, 'agent not found');
   const rows = await q.prepare(`SELECT ts, cpu_pct, load1, mem_used, mem_total, disk_used, disk_total,
-    net_rx, net_tx FROM agent_metrics WHERE agent_id = ? AND ts >= ? ORDER BY ts`)
+    net_rx, net_tx, disks FROM agent_metrics WHERE agent_id = ? AND ts >= ? ORDER BY ts`)
     .all(req.params.id, now() - hours * 3600000);
-  res.json(rows);
+  // `disks` is stored as JSON text; hand it out as the list it is (null from an agent < 0.5.0).
+  res.json(rows.map((r) => ({ ...r, disks: parseDisks(r.disks) })));
+});
+
+/* Host inventory (agent >= 0.6.0). `inventory: null` = this agent has not
+ * reported one; inside it, a part that is `null` is NOT KNOWN (the host lacks
+ * the tool), which is different from an empty list. */
+async function ownAgent(req, id) {
+  const agent = await q.prepare('SELECT id FROM agents WHERE id = ? AND org_id = ?').get(id, req.orgId);
+  if (!agent) throw new ApiProblem(404, 'agent not found');
+  return agent;
+}
+
+orgRoute({
+  method: 'get', path: '/agents/:id/inventory',
+  summary: 'What is on a host',
+  description: 'OS, open ports with the owning process, running services and installed packages, as the server '
+    + 'agent last reported them. Only software the package manager installed is listed.',
+  tags: ['Agents'], auth: 'session',
+  params: SOrg.AgentIdParam, query: SOrg.InventoryQuery,
+  responses: { 200: SOrg.InventoryResponse, 404: SOrg.ErrorResponse },
+}, async ({ params, query, req }) => {
+  const agent = await ownAgent(req, params.id);
+  const inv = await inventory.get(agent.id);
+  if (!inv) return { inventory: null };
+  const needle = query && query.q ? query.q.toLowerCase() : null;
+  const packages = inv.packages
+    ? inv.packages.filter(([n]) => !needle || n.toLowerCase().includes(needle)).map(([name, version]) => ({ name, version }))
+    : null;
+  return { inventory: { ts: inv.ts, os: inv.os, ports: inv.ports, services: inv.services,
+    packageManager: inv.packageManager, packageCount: inv.packageCount, packages } };
+});
+
+orgRoute({
+  method: 'get', path: '/agents/:id/inventory/changes',
+  summary: 'What changed on a host',
+  description: 'The differences between consecutive inventory snapshots: ports opened and closed, packages '
+    + 'installed, removed and upgraded, services started and stopped, OS and kernel changes.',
+  tags: ['Agents'], auth: 'session',
+  params: SOrg.AgentIdParam, query: SOrg.InventoryChangesQuery,
+  responses: { 200: SOrg.InventoryChangesResponse, 404: SOrg.ErrorResponse },
+}, async ({ params, query, req }) => {
+  const agent = await ownAgent(req, params.id);
+  const days = clampInt(query && query.days, 1, 90, 7);
+  return inventory.listChanges(agent.id, now() - days * 86400000, 1000);
+});
+
+orgRoute({
+  method: 'get', path: '/inventory/search',
+  summary: 'What runs where',
+  description: 'Which hosts of the organisation have a package installed (and in which version), or listen on '
+    + 'a port. Hosts whose agent is older than 0.6.0 have no inventory and are absent — an empty result is '
+    + 'not proof the software is nowhere.',
+  tags: ['Agents'], auth: 'session',
+  query: SOrg.InventorySearchQuery,
+  responses: { 200: SOrg.InventorySearchResponse },
+}, async ({ query, req }) => {
+  const pkg = query && query.package ? query.package : null;
+  const port = query && /^\d{1,5}$/.test(query.port || '') ? Number(query.port) : null;
+  if (!pkg && port == null) return { matches: [], truncated: false };
+  const matches = await inventory.search(req.orgId, { pkg, port }, 500);
+  return { matches, truncated: matches.length >= 500 };
 });
 
 router.delete('/agents/:id', sec.requireRole('lead'), async (req, res) => {

@@ -71,7 +71,8 @@ Config comes from environment variables or CLI flags — **flags win**.
 | — | `--logs` | off | Ship journald logs. |
 | — | `--probe` | off | Run synthetic checks. |
 | — | `--interval <sec>` | `60` | Heartbeat/metrics interval. |
-| — | `--disk-path <path>` | `/` | Filesystem to report disk usage for. |
+| — | `--no-inventory` | off | Do not report open ports, OS, packages and services (see *Inventory*). |
+| — | `--disk-path <paths>` | every local disk | Report only these mount points (comma-separated). Without it the agent discovers every local disk on the host. |
 | — | `--dry-run` | — | Collect metrics once, print JSON, exit 0. |
 | — | `--help` | — | Show usage. |
 
@@ -98,8 +99,76 @@ Every `--interval` seconds the agent POSTs a heartbeat (`hostname`, `platform`,
 | `cpuPct` | Two `/proc/stat` samples 1s apart: `100 * (1 - idle_delta/total_delta)`, where idle counts `idle + iowait`. |
 | `load1` | `os.loadavg()[0]` |
 | `memUsed` / `memTotal` | `/proc/meminfo`: `MemTotal - MemAvailable`, and `MemTotal` (bytes). |
-| `diskUsed` / `diskTotal` | `df -kP <disk-path>` (blocks × 1024, bytes). |
+| `disks` | One entry per local disk: `{ mount, device, fstype, readonly, used, total, inodesUsed, inodesTotal }` (sizes in bytes, from `df -kP` / `df -iP <mount>`). See *Disks* below. |
+| `diskUsed` / `diskTotal` | The root filesystem's entry from `disks` (or the first disk when `/` is not reported) — kept for servers older than the `disks` list. |
 | `netRx` / `netTx` | Sum of `rx_bytes` / `tx_bytes` across non-`lo` interfaces from `/proc/net/dev` (cumulative counters). |
+
+### Disks
+
+Since 0.5.0 the agent reports **every local disk**, not just `/`. A data volume
+mounted somewhere else is the disk that actually fills up, and with the old
+default it was invisible.
+
+- Disks are discovered from `/proc/mounts`: real local filesystems only (`ext2/3/4`,
+  `xfs`, `btrfs`, `zfs`, `f2fs`, `jfs`, `reiserfs`, `bcachefs`, `ntfs`, `exfat`).
+- **Left out on purpose:** virtual filesystems (`tmpfs`, `overlay`, `squashfs`, …),
+  the EFI partition (`vfat`) and network mounts (`nfs`, `cifs`) — `df` on a hung
+  network mount blocks.
+- A read-only mount is reported with `readonly: true`. It never counts as "full"
+  (a mounted image is full by design), but the server needs to see it to notice a
+  disk that *was* writable and no longer is.
+- A device mounted several times (bind mounts, btrfs subvolumes) is reported once:
+  a writable mount before a read-only one, then `/`, else its shortest path.
+- `inodesUsed` / `inodesTotal` are `null` where the filesystem does not count inodes.
+- A single failed `df` (5 s timeout on a box under heavy I/O) is bridged with the
+  previous reading for up to 3 cycles, so one slow cycle does not look like a lost disk.
+- At most 16 disks. If discovery finds nothing (a container whose root is `overlay`),
+  the agent falls back to `/`.
+- `--disk-path /,/mnt/data` switches discovery off and reports exactly those mount
+  points — also the way to include a network mount deliberately.
+
+What the server raises from the list, one event per disk, with the mount point as
+the event target:
+
+| Event | When |
+|-------|------|
+| `host_disk_high` | >= 90 % full (the root filesystem has no target, as before 0.5.0). |
+| `host_disk_filling` | Below 90 %, but at the last hour's growth the disk is full within 6 hours. |
+| `host_disk_inodes_high` | >= 90 % of inodes used — free space, but no new file can be created. |
+| `host_disk_readonly` | The mount was writable in the previous sample and is read-only now (what the kernel does after an I/O error). A mount that was always read-only never fires. |
+| `host_disk_missing` | The previous sample (at most 24 h old) reported the mount and this one does not. Raised once, on the transition. |
+
+## Inventory (open ports, OS, packages, services)
+
+Since 0.6.0 the agent also reports what is **on** the host, every 10 minutes
+(`POST /v1/agents/inventory`):
+
+| Part | Source |
+|------|--------|
+| `os` | `/etc/os-release` (`ID`, `VERSION_ID`, `PRETTY_NAME`) plus kernel release and CPU architecture. |
+| `ports` | Listening TCP and bound UDP sockets from `ss -Hlntup`: `{ proto, addr, port, process }`. The process name needs root. Without `ss` the agent reads `/proc/net/{tcp,udp}{,6}` instead — same sockets, no process name. |
+| `services` | Running systemd services (`systemctl list-units --type=service --state=running`). |
+| `packages` | `[name, version]` for every installed package, from `dpkg-query`, `rpm` or `apk` — whichever the distro has. |
+
+- A part the host cannot answer (no `ss`, no systemd, no package manager) is sent
+  as `null` = **not known**. The server never reads that as "nothing there".
+- The package list is a few thousand lines, so it travels only when its hash
+  changed; the server can ask for it again (`needPackages`).
+- **Only what the package manager installed is listed.** A binary unpacked by hand,
+  or the npm/pip dependencies of an application, are not in the inventory.
+- `--no-inventory` switches all of it off. `--dry-run --inventory` prints what
+  would be sent.
+
+The server keeps the latest snapshot per agent and logs every difference to the
+previous one (ports, packages, services, OS) for 90 days. Two differences are also
+raised as events:
+
+| Event | When |
+|-------|------|
+| `host_port_opened` | A listener appeared on a non-loopback address, below the ephemeral range (port < 32768). |
+| `host_port_closed` | Such a listener disappeared. |
+
+The first report of an agent is the baseline and raises nothing.
 
 ## Log shipping (`--logs`)
 

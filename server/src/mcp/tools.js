@@ -28,6 +28,7 @@ const plans = require('../plans');         // per-plan resource caps, mirrored f
 const incidents = require('../lib/incidents');
 const cases = require('../lib/cases');
 const chain = require('../engine/alert-chain');
+const inventory = require('../lib/inventory');
 
 const SEVERITY_HINT = 'OpsCat severity is 0-100; >=80 is critical, >=60 major, >=40 minor.';
 
@@ -96,6 +97,13 @@ function fail(message) {
 // ── tool registry ──────────────────────────────────────────────────────────
 // Each entry: { name, title, description, scope, role, inputSchema, outputSchema,
 //               annotations, handler(args, principal) }
+
+// agent_metrics.disks is JSON text: [{mount,device,fstype,used,total}] or NULL.
+function latestDisks(text) {
+  if (!text) return [];
+  try { const v = JSON.parse(text); return Array.isArray(v) ? v.filter((d) => d && isStr(d.mount, 255)) : []; }
+  catch { return []; }
+}
 
 const READ = 'read';
 const WRITE = 'write';
@@ -454,6 +462,11 @@ const TOOLS = [
       latest: z.object({
         ts: z.number(), cpuPct: z.number().nullable(), load1: z.number().nullable(),
         memUsedPct: z.number().nullable(), diskUsedPct: z.number().nullable(),
+        disks: z.array(z.object({
+          mount: z.string(), device: z.string().nullable(), fstype: z.string().nullable(),
+          usedBytes: z.number(), totalBytes: z.number(), usedPct: z.number().nullable(),
+          readonly: z.boolean(), inodesUsedPct: z.number().nullable(),
+        })).describe('Every local disk (agent >= 0.5.0); empty from an older agent. diskUsedPct is the root filesystem.'),
       }).nullable(),
       summary: z.object({ cpuAvgPct: z.number(), cpuMaxPct: z.number(), load1Max: z.number() }).nullable(),
     },
@@ -480,7 +493,7 @@ const TOOLS = [
         }
         return ok({ agent: null, windowHours: hours, samples: 0, latest: null, summary: null });
       }
-      const rows = await q.prepare(`SELECT ts, cpu_pct, load1, mem_used, mem_total, disk_used, disk_total
+      const rows = await q.prepare(`SELECT ts, cpu_pct, load1, mem_used, mem_total, disk_used, disk_total, disks
         FROM agent_metrics WHERE agent_id = ? AND ts >= ? ORDER BY ts`).all(agent.id, now() - hours * 3600000);
       const info = {
         id: agent.id, name: agent.name, hostname: agent.hostname,
@@ -501,9 +514,112 @@ const TOOLS = [
         latest: {
           ts: l.ts, cpuPct: l.cpu_pct, load1: l.load1,
           memUsedPct: pct(l.mem_used, l.mem_total), diskUsedPct: pct(l.disk_used, l.disk_total),
+          disks: latestDisks(l.disks).map((d) => ({
+            mount: d.mount, device: d.device || null, fstype: d.fstype || null,
+            usedBytes: Number(d.used), totalBytes: Number(d.total), usedPct: pct(Number(d.used), Number(d.total)),
+            readonly: d.readonly === true,
+            inodesUsedPct: d.inodesTotal ? pct(Number(d.inodesUsed), Number(d.inodesTotal)) : null,
+          })),
         },
         summary: { cpuAvgPct: round1(cpuSum / rows.length), cpuMaxPct: round1(cpuMax), load1Max: round1(loadMax) },
       });
+    },
+  },
+
+  {
+    name: 'opscat_get_agent_inventory',
+    title: 'Get host inventory',
+    description: 'What is ON a host: its OS, open (listening) ports with the owning process, running services '
+      + 'and installed packages, as the server agent last reported them (agent >= 0.6.0), plus what changed '
+      + 'recently. Identify the agent by id (from opscat_list_infrastructure) or name. Packages are only '
+      + 'returned when `package` is given (a case-insensitive substring) — a host has thousands. A part that '
+      + 'is null is NOT KNOWN (the host lacks the tool), which is different from an empty list. Only software '
+      + 'the package manager installed is listed; hand-installed binaries and npm/pip dependencies are not.',
+    scope: READ, role: 'analyst',
+    inputSchema: {
+      agentId: z.number().optional().describe('Agent id from opscat_list_infrastructure.'),
+      name: z.string().optional().describe('Agent name — alternative to agentId.'),
+      package: z.string().optional().describe('Return installed packages whose name contains this text.'),
+      changeDays: z.number().min(1).max(90).optional().describe('How far back to list changes. Default 7.'),
+    },
+    outputSchema: {
+      agent: z.object({ id: z.number(), name: z.string() }).nullable(),
+      reportedAt: z.number().nullable(),
+      os: z.object({
+        id: z.string().nullable(), versionId: z.string().nullable(), name: z.string().nullable(),
+        kernel: z.string().nullable(), arch: z.string().nullable(),
+      }).nullable(),
+      ports: z.array(z.object({
+        proto: z.string(), addr: z.string(), port: z.number(), process: z.string().nullable(),
+      })).nullable(),
+      services: z.array(z.string()).nullable(),
+      packageManager: z.string().nullable(),
+      packageCount: z.number().nullable(),
+      packages: z.array(z.object({ name: z.string(), version: z.string() })).nullable(),
+      changes: z.array(z.object({
+        ts: z.number(), kind: z.string(), name: z.string(),
+        oldValue: z.string().nullable(), newValue: z.string().nullable(),
+      })),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    handler: async (a, p) => {
+      // Resolved WITHIN the org, exactly like opscat_get_agent_metrics: the
+      // inventory tables key on agent_id, so the org boundary is this lookup.
+      const agent = a.agentId
+        ? await q.prepare('SELECT id, name FROM agents WHERE id = ? AND org_id = ?').get(a.agentId, p.orgId)
+        : (isStr(a.name, 100)
+          ? await q.prepare('SELECT id, name FROM agents WHERE name = ? AND org_id = ?').get(a.name, p.orgId)
+          : null);
+      const empty = { reportedAt: null, os: null, ports: null, services: null, packageManager: null,
+        packageCount: null, packages: null, changes: [] };
+      if (!agent) {
+        if (a.agentId != null || isStr(a.name, 100)) return fail('No agent with that id or name in this organization.');
+        return ok({ agent: null, ...empty });
+      }
+      const info = { id: Number(agent.id), name: agent.name };
+      const inv = await inventory.get(agent.id);
+      if (!inv) return ok({ agent: info, ...empty });
+      const needle = isStr(a.package, 200) ? a.package.toLowerCase() : null;
+      const packages = needle && inv.packages
+        ? inv.packages.filter(([n]) => n.toLowerCase().includes(needle)).slice(0, 200)
+          .map(([name, version]) => ({ name, version }))
+        : null;
+      const changes = await inventory.listChanges(agent.id, now() - clampInt(a.changeDays, 1, 90, 7) * 86400000, 200);
+      return ok({
+        agent: info, reportedAt: inv.ts, os: inv.os, ports: inv.ports, services: inv.services,
+        packageManager: inv.packageManager, packageCount: inv.packageCount, packages, changes,
+      });
+    },
+  },
+
+  {
+    name: 'opscat_find_software',
+    title: 'Find software or a port across hosts',
+    description: 'Which hosts have a package installed, and in which version — or which hosts listen on a port. '
+      + 'Searches the inventory of every server agent in the organization. Give `package` (case-insensitive '
+      + 'substring of the package name, e.g. "openssl"), `port`, or both. Use it to answer "where does X run" '
+      + 'and "which hosts still have version Y". Hosts whose agent is older than 0.6.0 have no inventory and '
+      + 'are silently absent — an empty result is not proof the software is nowhere.',
+    scope: READ, role: 'analyst',
+    inputSchema: {
+      package: z.string().optional().describe('Substring of the package name.'),
+      port: z.number().int().min(1).max(65535).optional().describe('Listening port number.'),
+    },
+    outputSchema: {
+      matches: z.array(z.object({
+        agentId: z.number(), agent: z.string(), kind: z.enum(['package', 'port']),
+        name: z.string().describe('Package name, or proto/addr:port for a listener.'),
+        version: z.string().nullable().describe('Package version, or the listening process for a port.'),
+      })),
+      truncated: z.boolean(),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    handler: async (a, p) => {
+      const pkg = isStr(a.package, 200) ? a.package : null;
+      const port = Number.isInteger(a.port) ? a.port : null;
+      if (!pkg && port == null) return ok({ matches: [], truncated: false });
+      const matches = await inventory.search(p.orgId, { pkg, port }, 300);
+      return ok({ matches, truncated: matches.length >= 300 });
     },
   },
 
