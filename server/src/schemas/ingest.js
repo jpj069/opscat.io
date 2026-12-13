@@ -128,6 +128,25 @@ const AgentHeartbeatResult = z.object({
   updateAvailable: z.boolean().describe('True when this agent is older and auto-update is on.'),
 });
 
+/* Enrollment: a provisioning system registers the host it is about to boot.
+ * `name` is strict on purpose — unlike the lenient agent bodies above, this is
+ * a NEW route with exactly one kind of caller, so there is no legacy traffic to
+ * keep working and a typo should be a 400, not an agent named "undefined". */
+const AgentEnrollBody = z.object({
+  name: z.string().trim().min(1).max(100)
+    .describe('Display name of the agent record — the host name. Unique per organization.'),
+  group: z.string().trim().min(1).max(100).optional().describe('Group label. Default "default".'),
+  logs: z.boolean().optional().describe('Put --logs (ship journald logs) into installCommand. Default true.'),
+});
+
+const AgentEnrollResult = z.object({
+  id: z.number().int(),
+  name: z.string(),
+  token: z.string().describe('Host Agent token (oca_…). Returned ONCE; only its hash is stored.'),
+  reissued: z.boolean().describe('True when a record of that name existed but had never reported, and got this new token.'),
+  installCommand: z.string().describe('Ready-to-run one-liner for the target host (root, Node >= 18).'),
+});
+
 const AgentContainersBody = z.object({
   containers: z.array(z.unknown()).optional().describe('docker ps + stats snapshot; first 200 are stored.'),
 }).loose();
@@ -189,6 +208,7 @@ module.exports = {
   IngestEventBody, IngestWebhookBody, OkResponse,
   OtlpLogsBody, OtlpTracesBody, OtlpTracesResult, OtlpMetricsResult, SentryBody,
   AgentHeartbeatBody, AgentHeartbeatResult, AgentContainersBody, AgentContainersResult,
+  AgentEnrollBody, AgentEnrollResult,
   AgentMetricsBody, AgentLogsBody, AgentInventoryBody, AgentInventoryResult,
   SyntheticCheck, SyntheticChecksResult, SyntheticReportBody, SyntheticReportResult,
 };

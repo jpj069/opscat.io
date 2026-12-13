@@ -1605,13 +1605,19 @@ export function CreateKeyModal({ onClose, onCreated, onSecret }:
         <div style={{ marginBottom: 10 }}>
           <span className="micro text-2xs">Scopes</span>
           <div className="row" style={{ gap: 14, marginTop: 6 }}>
-            {['ingest', 'agent', 'probe'].map((s) => (
+            {['ingest', 'agent', 'probe', 'enroll'].map((s) => (
               <label key={s} className="row text-sm" style={{ gap: 5, cursor: 'pointer' }}>
                 <input type="checkbox" checked={scopes.includes(s)} onChange={() => toggle(s)}
                   style={{ width: 'auto' }} />{s}
               </label>
             ))}
           </div>
+          {scopes.includes('enroll') && (
+            <div className="text-xs text-text2" style={{ marginTop: 6 }}>
+              enroll lets a provisioning script register new host agents (POST /v1/agents/enroll) and
+              nothing else. It cannot read data or change an existing agent.
+            </div>
+          )}
         </div>
         {err && <div className="text-sm" style={{ color: '#f85149', marginBottom: 8 }}>{err}</div>}
         <Button variant="primary" block

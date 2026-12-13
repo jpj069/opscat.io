@@ -138,6 +138,39 @@ Custom classifier rules are per-organization (Pipeline page / `/api/admin/pipeli
 and are evaluated before the built-ins. On the cloud edition, log-line endpoints additionally
 enforce the plan's `ingestLinesPerDay` limit and answer `429` once the day's allowance is spent.
 
+## Agent enrollment (`/v1`, API key scope `enroll`)
+
+For provisioning systems: register the Host Agent of a server before it boots, so
+monitoring is on from the first minute.
+
+- `POST /v1/agents/enroll` `{name, group?, logs?}` → `{id, name, token, reissued, installCommand}`.
+  Creates ONE agent record in the key's organization. `token` (`oca_…`) is returned
+  once; only its hash is stored. `installCommand` is the one-liner for the target host
+  (root, Node >= 18); `logs:false` leaves `--logs` out of it. One record is one host —
+  call it once per server and name the agent after the server.
+- `409` when the name belongs to an agent that has ever reported. It is **never
+  re-issued**: a route that rotated a live agent's token would let a leaked enroll key
+  silence a monitored host. Pick a new name, or delete the old record in the UI first.
+- A record of that name that has **never reported** gets a fresh token instead
+  (`reissued: true`, same `id`; the previous token stops working). That is the retry
+  path: a cloud provider refusing the order after the agent was enrolled leaves exactly
+  such a record.
+- `402` when the plan's `agents` allowance is used up, `400` for a missing/over-long
+  name, `403` for a key without the `enroll` scope.
+
+The key is an ordinary API key (`POST /api/admin/apikeys` with `scopes:['enroll']`, or
+Settings → API keys) and counts against the API-key allowance. The scope does exactly
+this one thing: it is refused on `/v1/ingest/*` and on the whole `/api` surface, it
+cannot read anything, and it cannot change or delete an existing agent. This is the
+only route where an API key may mint a credential — see the comment above the route in
+`server/src/routes/ingest.js` for why that is acceptable here.
+
+```sh
+curl -fsS https://opscat.example/v1/agents/enroll \
+  -H "Authorization: Bearer $OPSCAT_ENROLL_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"web-01"}'
+```
+
 ## Syslog collectors (`/v1`, API key scope `collector`)
 
 A collector runs in the customer's network, receives syslog and ships it here.
@@ -301,7 +334,7 @@ response schema. What follows is the reasoning behind them.
   trial end date on a plan that does not end.
 
   The link path is the default wherever mail works: it means no shared secret ever exists, so there is nothing for the forced-change dialog to guard. See `server/src/lib/invites.js` and `server/e2e-invite.js` (61 checks).
-- `GET/POST/PATCH /api/admin/apikeys` (lead+) — POST → `{key}` shown once
+- `GET/POST/PATCH /api/admin/apikeys` (lead+) — POST → `{key}` shown once (scopes: `ingest`, `agent`, `probe`, `api`, `enroll`; `collector` keys only come from `POST /api/syslog/endpoints`)
 - `GET/POST/PATCH/DELETE /api/admin/snmp/targets` (lead+) — `{name,host,port,version:'2c'|'3',community?,oids:[{oid,label}],intervalS}`; v3 instead of community: `{v3User, v3Level:'noAuthNoPriv'|'authNoPriv'|'authPriv', v3AuthProtocol:'sha'|'md5', v3AuthKey, v3PrivProtocol:'aes'|'des', v3PrivKey}` (keys stored encrypted, never returned)
 - `GET /api/admin/agents` (`{id,name,group,hostname,platform,version,active,autoUpdate,lastSeenAt,online}`), POST (lead+, `{name,group,autoUpdate?}` default true) → `{token}` once — the name is unique **within the org** (`409` on a duplicate; it was globally unique until migration 036, which both leaked another tenant's names and made onboarding's fixed `my-first-server` claimable once per instance), PATCH `/:id` `{autoUpdate}`, `GET /api/admin/agents/:id/metrics?hours=` → one row per minute `{ts,cpu_pct,load1,mem_used,mem_total,disk_used,disk_total,net_rx,net_tx,disks}`. `disks` is every local disk the agent found, `[{mount,device,fstype,readonly,used,total,inodesUsed,inodesTotal}]`, sizes in bytes (agent >= 0.5.0; `null` from an older agent); `disk_used`/`disk_total` stay the root filesystem. `POST /v1/agents/metrics` raises per disk, with the mount point as the event target: `host_disk_high` (>= 90 % full; no target for `/`), `host_disk_filling` (full within 6 h at the last hour's growth), `host_disk_inodes_high` (>= 90 % of inodes), `host_disk_readonly` (was writable, now read-only) and `host_disk_missing` (in the previous sample, gone now)
 - **Host inventory** (agent >= 0.6.0) — `GET /api/admin/agents/:id/inventory?q=` → `{inventory: null}` if the agent never reported one, else `{inventory:{ts,os:{id,versionId,name,kernel,arch},ports:[{proto,addr,port,process}],services:[name],packageManager,packageCount,packages:[{name,version}]}}`; a part that is `null` is NOT KNOWN (the host lacks the tool), not empty; `q` filters packages by name (case-insensitive substring). `GET /api/admin/agents/:id/inventory/changes?days=` (1-90, default 7) → `[{ts,kind,name,oldValue,newValue}]` newest first, `kind` ∈ `port_opened|port_closed|package_added|package_removed|package_changed|service_started|service_stopped|os_changed` (kept 90 days). `GET /api/admin/inventory/search?package=&port=` → `{matches:[{agentId,agent,kind:'package'|'port',name,version}],truncated}` across the org's agents (`version` is the listening process for a port; empty with neither). All three are schema-first and in `/openapi.json`. Written by `POST /v1/agents/inventory` (agent token): each report is diffed against the previous snapshot; a listener on a non-loopback address below port 32768 that appears raises `host_port_opened`, one that disappears `host_port_closed` — never on the first report

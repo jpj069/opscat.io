@@ -11,6 +11,7 @@ const { getOrgSetting } = require('../db');
 const pipeline = require('../engine/pipeline');
 const synthEngine = require('../engine/synthetics');
 const plans = require('../plans');
+const tokens = require('../lib/tokens');
 const { createRouteRegistrar, ApiProblem } = require('../lib/route-schema');
 const S = require('../schemas/ingest');
 const SY = require('../schemas/syslog');
@@ -449,6 +450,93 @@ try {
   bundledAgent = require('fs').readFileSync(AGENT_FILE, 'utf8');
   bundledAgentVersion = (/const VERSION = '([^']+)'/.exec(bundledAgent) || [])[1] || null;
 } catch { /* no bundled agent in this build */ }
+
+/* ---- agent enrollment ------------------------------------------------------
+ *
+ * Lets a provisioning system (a script that creates servers) register the Host
+ * Agent for the machine it is about to boot, so monitoring is on from the first
+ * minute instead of being a step somebody remembers afterwards.
+ *
+ * The management API refuses API keys for everything that mints a credential
+ * ("a credential that can mint another credential is a privilege-escalation
+ * path", security.js). This is the ONE deliberate opening in that rule, and it
+ * is narrow in every direction that matters:
+ *
+ *   * the scope is `enroll` and nothing else accepts it — not /v1/ingest/*, not
+ *     the Bearer path of /api (that wants `api`);
+ *   * what it mints is a Host Agent token, the weakest credential there is: it
+ *     can report heartbeat, metrics and logs for ONE agent record and read
+ *     nothing;
+ *   * it can only ADD records. A name whose agent has EVER reported is a 409,
+ *     never a re-issue — a route that rotated the token of a live agent would
+ *     let a leaked enroll key silence any monitored host by invalidating its
+ *     token. A record that has NEVER reported (`last_seen_at IS NULL`) is the
+ *     one case that IS re-issued: a cloud provider that refuses the order after
+ *     the agent was enrolled ("error during placement") leaves exactly such a
+ *     record, and without this the retry under the same name could never be
+ *     monitored. Nothing is watching a host that never reported, so there is
+ *     nothing to silence;
+ *   * the org's `agents` plan allowance still applies, which also bounds what a
+ *     leaked key can create.
+ *
+ * e2e-enroll pins each of those as a refusal that wrote nothing. */
+
+route({
+  method: 'post', path: '/agents/enroll',
+  summary: 'Enroll a host agent',
+  description: 'Creates one agent record in the key\'s organization and returns its token once, plus the '
+    + 'install command. One record is one host. A name whose agent has ever reported is refused (409); a '
+    + 'record that never reported gets a fresh token instead (reissued: true), so a failed provision can be retried.',
+  tags: ['Agents'], auth: 'apiKey',
+  middleware: [sec.requireApiKey('enroll')],
+  body: S.AgentEnrollBody,
+  responses: { 200: S.AgentEnrollResult, 400: S.ErrorResponse, 402: S.ErrorResponse,
+    403: S.ErrorResponse, 409: S.ErrorResponse, 429: S.ErrorResponse },
+}, async ({ body, req }) => {
+  const base = config.baseUrl;
+  const flags = body.logs === false ? '' : '--logs';
+  const answer = (id, token, reissued) => ({
+    id: Number(id), name: body.name, token, reissued,
+    installCommand: `curl -fsSL ${base}/agent/install.sh | sudo `
+      + `OPSCAT_URL=${base} OPSCAT_AGENT_TOKEN=${token} OPSCAT_AGENT_FLAGS="${flags}" sh`,
+  });
+  const existing = await q.prepare('SELECT id, last_seen_at FROM agents WHERE name = ? AND org_id = ?')
+    .get(body.name, req.orgId);
+  if (existing) {
+    if (existing.last_seen_at) throw new ApiProblem(409, 'agent name already exists');
+    // Never reported: re-issue. The `last_seen_at IS NULL` in the UPDATE is the
+    // guard, not the read above — a first heartbeat between the two must win.
+    const fresh = tokens.mint('agentToken');
+    const upd = await q.prepare(`UPDATE agents SET token_hash = ?, grp = ?
+      WHERE id = ? AND org_id = ? AND last_seen_at IS NULL`)
+      .run(sha256(fresh), body.group || 'default', existing.id, req.orgId);
+    if (!upd.changes) throw new ApiProblem(409, 'agent name already exists');
+    sec.audit(null, 'agent_enroll', `${body.name} via key "${req.apiKey.name}" (re-issued, never reported)`, req.orgId);
+    return answer(existing.id, fresh, true);
+  }
+  const org = await q.prepare('SELECT plan FROM organizations WHERE id = ?').get(req.orgId);
+  const lim = await plans.checkLimit(req.orgId, org ? org.plan : null, 'agents');
+  if (!lim.ok) {
+    throw new ApiProblem(402, `plan limit reached (${lim.used}/${lim.limit} agents) — upgrade your plan to add more`);
+  }
+  const token = tokens.mint('agentToken');
+  let id;
+  try {
+    id = await q.prepare(`INSERT INTO agents (org_id, name, grp, token_hash, auto_update, created_at)
+      VALUES (?, ?, ?, ?, 1, ?)`)
+      .insert(req.orgId, body.name, body.group || 'default', sha256(token), now());
+  } catch (e) {
+    // Two provisioners racing for one name: the UNIQUE (org_id, name) index
+    // decides, and the loser is the same 409 the check above would have given.
+    if (await q.prepare('SELECT id FROM agents WHERE name = ? AND org_id = ?').get(body.name, req.orgId)) {
+      throw new ApiProblem(409, 'agent name already exists');
+    }
+    throw e;
+  }
+  // No user is acting — the audit row names the KEY, which is the only identity there is.
+  sec.audit(null, 'agent_enroll', `${body.name} via key "${req.apiKey.name}"`, req.orgId);
+  return answer(id, token, false);
+});
 
 route({
   method: 'post', path: '/agents/heartbeat',

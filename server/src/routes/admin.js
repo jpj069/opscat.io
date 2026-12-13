@@ -200,7 +200,10 @@ router.post('/apikeys', sec.requireRole('lead'), async (req, res) => {
   // only way to get one is POST /api/syslog/endpoints, which writes both rows
   // in one transaction. An unknown scope is filtered out and the request then
   // fails as "at least one valid scope required"; e2e-collector pins that.
-  const allowed = ['ingest', 'agent', 'probe', 'api'];
+  // `enroll` may do exactly one thing: POST /v1/agents/enroll, which adds a Host
+  // Agent record and returns its token (routes/ingest.js has the reasoning). It
+  // carries no role — it never reaches the role-checked /api surface.
+  const allowed = ['ingest', 'agent', 'probe', 'api', 'enroll'];
   const sc = (Array.isArray(scopes) ? scopes : ['ingest']).filter((s) => allowed.includes(s));
   if (!sc.length) return httpError(res, 400, 'at least one valid scope required');
   // A key must never outrank the person minting it, or `lead` could hand out an
