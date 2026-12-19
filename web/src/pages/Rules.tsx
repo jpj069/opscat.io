@@ -20,7 +20,7 @@ const RULE_COLS = [COL.text, COL.label, COL.text, COL.num, COL.num, COL.toggle, 
 const NOTIF_COLS = [COL.age, COL.text, COL.text, COL.label, COL.status].join(' ');
 const DEFAULT_TRIGGERS = ['ddos', 'out_of_memory', 'synthetic_check_failed', 'snmp_unreachable',
   'agent_offline', 'host_disk_high', 'host_disk_filling', 'host_disk_inodes_high', 'host_disk_readonly',
-  'host_disk_missing', 'host_port_opened', 'host_port_closed', 'sentry_error', 'tls_cert_expiring', 'heartbeat_missed', 'container_down',
+  'host_disk_missing', 'host_port_opened', 'host_port_closed', 'host_port_exposed', 'sentry_error', 'tls_cert_expiring', 'heartbeat_missed', 'container_down',
   'bridge_insight', 'incident_created', 'incident_status_changed', 'incident_resolved'];
 
 export default function Rules() {

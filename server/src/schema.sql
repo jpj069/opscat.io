@@ -293,6 +293,9 @@ CREATE TABLE IF NOT EXISTS agents (
   auto_update   BIGINT NOT NULL DEFAULT 1,  -- self-update to the server-bundled agent
   last_seen_at  BIGINT,
   created_at    BIGINT NOT NULL,
+  -- Comma-separated ports that MAY be reachable on this host, on top of the
+  -- org's exposure_allowed_ports. NULL = none beyond the org's list.
+  exposure_allowed_ports TEXT,
   UNIQUE (org_id, name)
 );
 CREATE INDEX IF NOT EXISTS idx_agents_org ON agents(org_id);
@@ -324,7 +327,35 @@ CREATE TABLE IF NOT EXISTS agent_inventory (
   pkg_manager   TEXT,              -- dpkg | rpm | apk
   packages      TEXT,              -- JSON [[name,version]]; NULL = not known
   packages_hash TEXT,
-  package_count BIGINT
+  package_count BIGINT,
+  exposure_checked_at BIGINT         -- last outside-in port check of this host (engine/exposure.js)
+);
+
+-- The addresses an agent is OBSERVED to connect from, one per IP family. The
+-- agent pings once over IPv4 and once over IPv6 (>= 0.7.0); the server records
+-- the source address it saw. Observed, never reported: this is the only
+-- address the exposure check will connect to, so a host cannot point the
+-- check at somebody else's machine by naming it.
+CREATE TABLE IF NOT EXISTS agent_addresses (
+  agent_id      BIGINT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  family        BIGINT NOT NULL CHECK (family IN (4, 6)),
+  ip            TEXT NOT NULL,
+  seen_at       BIGINT NOT NULL,
+  PRIMARY KEY (agent_id, family)
+);
+
+-- Outside-in view of a host's listening TCP ports: which of the ports the
+-- agent reports answer a connect from the OpsCat server. One row per port,
+-- replaced on every check.
+CREATE TABLE IF NOT EXISTS agent_port_exposure (
+  agent_id      BIGINT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  port          BIGINT NOT NULL,
+  open          BIGINT NOT NULL,           -- 1 = a TCP connect from the OpsCat server succeeded
+  open_on       TEXT,                      -- JSON [ip] the port answered on
+  process       TEXT,
+  checked_at    BIGINT NOT NULL,
+  first_open_at BIGINT,
+  PRIMARY KEY (agent_id, port)
 );
 
 CREATE TABLE IF NOT EXISTS agent_inventory_changes (

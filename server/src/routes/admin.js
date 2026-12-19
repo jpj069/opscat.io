@@ -28,6 +28,7 @@ const { validateSshKey, parseCidrs } = require('../lib/sshaccess');
 const { validateUserAgent } = require('../lib/useragent');
 const invites = require('../lib/invites');
 const inventory = require('../lib/inventory');
+const exposure = require('../engine/exposure');
 
 const router = express.Router();
 router.use(sec.requireSession);
@@ -261,7 +262,8 @@ router.patch('/apikeys/:id', sec.requireRole('lead'), async (req, res) => {
 // `status_published` stays here because it is the switch the Settings screen and
 // EE org provisioning have always flipped; it write-throughs to the default page
 // below, so there is still only one truth.
-const PUBLIC_SETTINGS = ['org_name', 'backend_label', 'status_published', 'retention_logs_days', 'onboarding_done'];
+const PUBLIC_SETTINGS = ['org_name', 'backend_label', 'status_published', 'retention_logs_days', 'onboarding_done',
+  'exposure_checks', 'exposure_allowed_ports'];
 const ADMIN_SETTINGS = [...PUBLIC_SETTINGS, 'onboarding_role', 'onboarding_goal', 'onboarding_source',
   'alert_email_from', 'auth_email_from', 'msteams_webhook_url', 'telegram_bot_token', 'pushover_token', 'classifiers',
   'status_reports_enabled', 'status_reports_public', 'status_reports_threshold',
@@ -398,6 +400,20 @@ router.patch('/settings', sec.requireRole('admin'), async (req, res) => {
       return httpError(res, 400,
         `your plan keeps logs for up to ${cap} days — upgrade for longer retention`);
     }
+  }
+  // Outside-in port check: '1'/'0', and a comma-separated port list. The list is
+  // stored normalised, so "22, 80,443" and "443,80,22" are the same setting — and
+  // a typo is refused instead of silently allowing nothing.
+  if (b.exposure_checks !== undefined && b.exposure_checks !== '0' && b.exposure_checks !== '1') {
+    return httpError(res, 400, "exposure_checks must be '1' or '0'");
+  }
+  if (b.exposure_allowed_ports !== undefined) {
+    const raw = String(b.exposure_allowed_ports).split(',').map((s) => s.trim()).filter(Boolean);
+    const ports = exposure.parsePorts(raw.join(','));
+    if (ports.length !== new Set(raw).size || ports.length > 200) {
+      return httpError(res, 400, 'exposure_allowed_ports must be a comma-separated list of ports (1-65535)');
+    }
+    b.exposure_allowed_ports = ports.join(',');
   }
   // eslint-disable-next-line no-await-in-loop
   for (const [k, v] of Object.entries(b)) await setOrgSetting(req.orgId, k, v);
@@ -1276,9 +1292,10 @@ function parseDisks(text) {
 router.get('/agents', async (req, res) => {
   const t = now();
   res.json((await q.prepare(`SELECT id, name, grp, hostname, platform, version, active, auto_update,
-    last_seen_at, created_at FROM agents WHERE org_id = ? ORDER BY grp, id`).all(req.orgId))
+    last_seen_at, created_at, exposure_allowed_ports FROM agents WHERE org_id = ? ORDER BY grp, id`).all(req.orgId))
     .map((a) => ({ id: a.id, name: a.name, group: a.grp, hostname: a.hostname, platform: a.platform,
       version: a.version, active: !!a.active, autoUpdate: !!a.auto_update, lastSeenAt: a.last_seen_at,
+      exposureAllowedPorts: exposure.parsePorts(a.exposure_allowed_ports),
       online: !!a.last_seen_at && t - a.last_seen_at < 3 * 60 * 1000 })));
 });
 
@@ -1306,6 +1323,18 @@ router.patch('/agents/:id', sec.requireRole('lead'), async (req, res) => {
   const a = await q.prepare('SELECT * FROM agents WHERE id = ? AND org_id = ?').get(req.params.id, req.orgId);
   if (!a) return httpError(res, 404, 'agent not found');
   const b = req.body || {};
+  // exposureAllowedPorts: the ports that may be reachable on THIS host, on top of
+  // the organisation's list. An array of ports; [] clears it.
+  if (b.exposureAllowedPorts !== undefined) {
+    const list = b.exposureAllowedPorts;
+    if (!Array.isArray(list) || list.length > 200
+        || !list.every((n) => Number.isInteger(n) && n >= 1 && n <= 65535)) {
+      return httpError(res, 400, 'exposureAllowedPorts must be an array of ports (1-65535)');
+    }
+    const ports = [...new Set(list)].sort((x, y) => x - y);
+    await q.prepare('UPDATE agents SET exposure_allowed_ports = ? WHERE id = ? AND org_id = ?')
+      .run(ports.length ? ports.join(',') : null, a.id, req.orgId);
+  }
   await q.prepare('UPDATE agents SET auto_update = COALESCE(?, auto_update) WHERE id = ? AND org_id = ?')
     .run(typeof b.autoUpdate === 'boolean' ? (b.autoUpdate ? 1 : 0) : null, a.id, req.orgId);
   sec.audit(req.user.id, 'agent_update', a.name, req.orgId);
@@ -1383,6 +1412,21 @@ orgRoute({
   const matches = await inventory.search(req.orgId, { pkg, port }, 500);
   return { matches, truncated: matches.length >= 500 };
 });
+
+orgRoute({
+  method: 'get', path: '/inventory/exposure',
+  summary: 'Which ports answer from the internet',
+  description: 'The outside-in check: every 6 hours OpsCat connects to the listening TCP ports each host reports, '
+    + 'on the address the host itself connects from. A port that is open and not allowed raises host_port_exposed. '
+    + '"Open" means reachable from the OpsCat server; UDP is not checked.',
+  tags: ['Agents'], auth: 'session',
+  query: SOrg.ExposureQuery,
+  responses: { 200: SOrg.ExposureResponse },
+}, async ({ query, req }) => ({
+  enabled: exposure.enabledFor(req.orgId),
+  allowedPorts: [...exposure.allowedPorts(req.orgId, null)].sort((x, y) => x - y),
+  ports: await exposure.listForOrg(req.orgId, { onlyOpen: !(query && query.all === '1') }),
+}));
 
 router.delete('/agents/:id', sec.requireRole('lead'), async (req, res) => {
   await q.prepare('DELETE FROM agents WHERE id = ? AND org_id = ?').run(req.params.id, req.orgId);

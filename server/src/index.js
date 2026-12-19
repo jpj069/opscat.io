@@ -250,6 +250,7 @@ async function boot() {
   require('./engine/reputation').start();
   require('./engine/snmp').start();
   require('./engine/heartbeats').start();
+  require('./engine/exposure').start();       // outside-in port check of the hosts agents run on
   require('./engine/vendors').start();
   require('./engine/reports').start();
   require('./engine/retention').start();

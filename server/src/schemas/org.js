@@ -99,7 +99,25 @@ const InventorySearchResponse = z.object({
   truncated: z.boolean(),
 }).describe('Which of the organisation\'s hosts have a package or listen on a port. Empty when neither is given.');
 
+const ExposureQuery = z.object({
+  all: z.string().optional().describe('`1` to include ports that were checked and found closed.'),
+}).loose();
+
+const ExposureResponse = z.object({
+  enabled: z.boolean().describe('Whether the outside-in check runs for this organisation.'),
+  allowedPorts: z.array(z.number().int()).describe('Ports that may be reachable on every host (default 22, 80, 443).'),
+  ports: z.array(z.object({
+    agentId: z.number(), agent: z.string(), port: z.number().int(), process: z.string().nullable(),
+    open: z.boolean().describe('A TCP connect from the OpsCat server succeeded.'),
+    openOn: z.array(z.string()).describe('The host addresses the port answered on.'),
+    allowed: z.boolean().describe('On the organisation\'s or the host\'s allowed list — open and not allowed is the finding.'),
+    checkedAt: z.number(), firstOpenAt: z.number().nullable(),
+  })),
+}).describe('Which listening TCP ports of the organisation\'s hosts answer from the internet. Hosts are checked '
+  + 'every 6 hours; a host with an agent older than 0.7.0 is absent.');
+
 module.exports = {
+  ExposureQuery, ExposureResponse,
   AgentIdParam, InventoryQuery, InventoryResponse, InventoryChangesQuery, InventoryChangesResponse,
   InventorySearchQuery, InventorySearchResponse,
   ErrorResponse, OrgAvatarUploadBody, OrgAvatarResponse, OrgAvatarParam,

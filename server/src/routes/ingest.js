@@ -5,6 +5,7 @@ const express = require('express');
 const q = require('../db/shim');
 const { now, sha256, clampInt, isStr, httpError } = require('../util');
 const inventory = require('../lib/inventory');
+const net = require('net');
 const sec = require('../security');
 const { resolveUserAgent } = require('../lib/useragent');
 const { getOrgSetting } = require('../db');
@@ -855,6 +856,30 @@ route({
     }, 'agents', false, req.agent.org_id);
   }
   return { ok: true, needPackages };
+});
+
+/* The address an agent connects from, recorded per IP family. The agent pings
+ * this once over IPv4 and once over IPv6; the body is ignored on purpose — the
+ * only thing stored is the source address THIS server saw, because that is the
+ * one address the outside-in port check (engine/exposure.js) will connect to. */
+route({
+  method: 'post', path: '/agents/address',
+  summary: 'Record the address an agent connects from',
+  description: 'Called by the agent (>= 0.7.0) once per IP family. Stores the request\'s source address — never '
+    + 'anything from the body — as the address the outside-in port check may connect to.',
+  tags: ['Agents'], auth: 'agentToken',
+  middleware: [requireAgentToken],
+  body: S.AgentAddressBody,
+  responses: { 200: S.AgentAddressResult },
+}, async ({ req }) => {
+  let ip = String(req.ip || '');
+  if (ip.toLowerCase().startsWith('::ffff:') && net.isIPv4(ip.slice(7))) ip = ip.slice(7);
+  const family = net.isIPv4(ip) ? 4 : (net.isIPv6(ip) ? 6 : 0);
+  if (!family) return { ok: true, family: null };
+  await q.prepare(`INSERT INTO agent_addresses (agent_id, family, ip, seen_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(agent_id, family) DO UPDATE SET ip = excluded.ip, seen_at = excluded.seen_at`)
+    .run(req.agent.id, family, ip, now());
+  return { ok: true, family };
 });
 
 // Agents can also ship logs with their token (no separate API key needed).

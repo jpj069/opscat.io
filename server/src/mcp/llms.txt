@@ -71,6 +71,8 @@ read-only credential does not see the write tools at all — they are absent fro
   to filter) and what changed recently.
 - `opscat_find_software` — which hosts have a package installed and in which
   version, or which hosts listen on a port.
+- `opscat_list_exposed_ports` — which listening ports actually answer from the
+  internet (`onlyUnexpected: true` for the ones that should not).
 - `opscat_list_vendors` — third-party providers whose status pages OpsCat tracks;
   `onlyDisrupted: true` for the supply-chain problem list.
 

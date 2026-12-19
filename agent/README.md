@@ -170,6 +170,31 @@ raised as events:
 
 The first report of an agent is the baseline and raises nothing.
 
+## Outside-in port check
+
+Listening is not the same as reachable: the host firewall, the cloud firewall in
+front of it, or neither (a container runtime can publish a port past both) decide
+that. So the server checks. Every 6 hours it opens a TCP connection to each
+listening port the inventory reports and records which ones answer.
+
+- **What the agent does (>= 0.7.0):** after each inventory report it pings
+  `POST /v1/agents/address` twice, once forced onto IPv4 and once onto IPv6. The
+  body is empty; the server stores the **source address it saw**. Both families,
+  because a host that prefers IPv6 would otherwise never show its IPv4 address,
+  and a container-published port is typically IPv4-only. A family the host has no
+  route for fails quietly.
+- **What the server connects to:** only an address it observed that way within
+  the last 48 hours, only if it is a public address, and only TCP ports the
+  inventory lists as bound to that address or to a wildcard, below port 32768, at
+  most 64 per host. Nothing the agent *says* about its address is used.
+- **What "open" means:** reachable from the OpsCat server. A firewall that admits
+  only named source addresses shows as closed. UDP is not checked.
+- **Allowed ports:** 22, 80 and 443 by default (org setting
+  `exposure_allowed_ports`), plus a per-host list (`exposureAllowedPorts` on the
+  agent). An open port that is not allowed raises `host_port_exposed`.
+- **Off switch:** org setting `exposure_checks = 0`. `--no-inventory` on a host
+  also ends it there, since there are then no ports to check.
+
 ## Log shipping (`--logs`)
 
 Spawns `journalctl -f -o json -n 0` and ships lines to `POST /v1/agents/logs`

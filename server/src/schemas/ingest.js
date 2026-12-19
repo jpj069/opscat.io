@@ -171,6 +171,12 @@ const AgentInventoryResult = z.object({
   needPackages: z.boolean().describe('The server has no package list for this hash — send it next time.'),
 });
 
+const AgentAddressBody = z.looseObject({}).describe('Ignored. Only the source address of the request is recorded.');
+const AgentAddressResult = z.object({
+  ok: z.literal(true),
+  family: z.number().int().nullable().describe('4 or 6 — the IP family the request arrived over; null if unreadable.'),
+});
+
 const AgentLogsBody = z.object({
   logs: z.array(LogEntry).describe('Max 500 entries per batch.'),
 }).loose();
@@ -209,6 +215,6 @@ module.exports = {
   OtlpLogsBody, OtlpTracesBody, OtlpTracesResult, OtlpMetricsResult, SentryBody,
   AgentHeartbeatBody, AgentHeartbeatResult, AgentContainersBody, AgentContainersResult,
   AgentEnrollBody, AgentEnrollResult,
-  AgentMetricsBody, AgentLogsBody, AgentInventoryBody, AgentInventoryResult,
+  AgentMetricsBody, AgentLogsBody, AgentInventoryBody, AgentInventoryResult, AgentAddressBody, AgentAddressResult,
   SyntheticCheck, SyntheticChecksResult, SyntheticReportBody, SyntheticReportResult,
 };

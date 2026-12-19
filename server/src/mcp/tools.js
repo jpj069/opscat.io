@@ -29,6 +29,7 @@ const incidents = require('../lib/incidents');
 const cases = require('../lib/cases');
 const chain = require('../engine/alert-chain');
 const inventory = require('../lib/inventory');
+const exposure = require('../engine/exposure');
 
 const SEVERITY_HINT = 'OpsCat severity is 0-100; >=80 is critical, >=60 major, >=40 minor.';
 
@@ -620,6 +621,41 @@ const TOOLS = [
       if (!pkg && port == null) return ok({ matches: [], truncated: false });
       const matches = await inventory.search(p.orgId, { pkg, port }, 300);
       return ok({ matches, truncated: matches.length >= 300 });
+    },
+  },
+
+  {
+    name: 'opscat_list_exposed_ports',
+    title: 'List ports reachable from the internet',
+    description: 'The outside-in view: which listening TCP ports of the organisation\'s hosts actually answer from '
+      + 'the internet. OpsCat connects, every 6 hours, to the ports each host reports, on the address the host '
+      + 'itself connects from. `allowed: false` on an open port is the finding (it also raises host_port_exposed); '
+      + '22, 80 and 443 are allowed by default. "Open" means reachable from the OpsCat server — a firewall that '
+      + 'admits only named source addresses shows as closed. UDP is not checked. Hosts with an agent older than '
+      + '0.7.0, or not checked yet, are absent — an empty list is not proof nothing is exposed.',
+    scope: READ, role: 'analyst',
+    inputSchema: {
+      includeClosed: z.boolean().optional().describe('Also list ports that were checked and found closed.'),
+      onlyUnexpected: z.boolean().optional().describe('Only open ports that are not on the allowed list.'),
+    },
+    outputSchema: {
+      enabled: z.boolean(),
+      allowedPorts: z.array(z.number()),
+      ports: z.array(z.object({
+        agentId: z.number(), agent: z.string(), port: z.number(), process: z.string().nullable(),
+        open: z.boolean(), openOn: z.array(z.string()), allowed: z.boolean(),
+        checkedAt: z.number(), firstOpenAt: z.number().nullable(),
+      })),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    handler: async (a, p) => {
+      let ports = await exposure.listForOrg(p.orgId, { onlyOpen: a.includeClosed !== true });
+      if (a.onlyUnexpected === true) ports = ports.filter((x) => x.open && !x.allowed);
+      return ok({
+        enabled: exposure.enabledFor(p.orgId),
+        allowedPorts: [...exposure.allowedPorts(p.orgId, null)].sort((x, y) => x - y),
+        ports: ports.slice(0, 500),
+      });
     },
   },
 

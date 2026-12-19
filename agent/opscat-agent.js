@@ -33,7 +33,7 @@ const dns = require('dns');
 const { execFile, spawn } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const HTTP_TIMEOUT_MS = 10000;
 const LOG_QUEUE_CAP = 2000;
 const LOG_BATCH = 100;
@@ -605,6 +605,31 @@ async function collectInventory() {
   return { os: osInfo(), ports, services, packages };
 }
 
+/* Tell the server which address this host connects from — once per IP family,
+ * by forcing the connection onto that family. The server stores the SOURCE
+ * address it sees (the body is empty and ignored), and that is the only
+ * address its outside-in port check will connect to. Both families, because a
+ * host that prefers IPv6 would otherwise never show its IPv4 address, and a
+ * container-published port is typically reachable on IPv4 only. A family the
+ * host has no route for simply fails, quietly. */
+function pingAddress(family) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(cfg.url + '/v1/agents/address'); } catch (e) { return resolve(false); }
+    const mod = u.protocol === 'http:' ? require('http') : require('https');
+    const req = mod.request({
+      hostname: u.hostname.replace(/^\[|\]$/g, ''),
+      port: u.port || (u.protocol === 'http:' ? 80 : 443),
+      path: u.pathname, method: 'POST', family, timeout: HTTP_TIMEOUT_MS,
+      headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json', 'Content-Length': 2 },
+    }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode === 200)); });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+    req.end('{}');
+    return undefined;
+  });
+}
+
 /* The package list is sent when its hash differs from the last one the server
  * confirmed. The server can also ask for it (`needPackages`) — it has no copy
  * after a fresh install or a restore — and gets it on the next round. */
@@ -625,6 +650,7 @@ async function reportInventory() {
   if (!res) { lastInventoryAt = 0; return; }       // try again next tick
   confirmedPackagesHash = res.needPackages ? null : (pk ? pk.hash : null);
   if (res.needPackages) lastInventoryAt = 0;
+  await Promise.all([pingAddress(4), pingAddress(6)]);
 }
 
 // --- heartbeat + metrics tick ----------------------------------------------
