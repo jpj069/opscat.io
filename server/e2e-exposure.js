@@ -220,6 +220,17 @@ async function main() {
   await exposure.tick();
   chk('a private address is never connected to', connections === 0 && (await rowsOf(c)).length === 0,
     `connections ${connections}`);
+  // …and is not even recorded. In production a private SOURCE is a proxy hop that
+  // hid the real address (every IPv6 client behind the container runtime's
+  // userland proxy looks like 172.x), and storing it overwrote the host's real
+  // address whenever that ping landed second.
+  await q.prepare('UPDATE agent_addresses SET ip = ? WHERE agent_id = ?').run('203.0.113.7', c.id);
+  const hidden = await agentPost(c, '/v1/agents/address', {});
+  chk('a ping from a private source address is answered but stores nothing',
+    hidden.status === 200 && hidden.j.family === null, JSON.stringify(hidden.j));
+  chk('…so it cannot overwrite the address already on file',
+    (await q.prepare('SELECT ip FROM agent_addresses WHERE agent_id = ?').get(c.id)).ip === '203.0.113.7');
+  await q.prepare('UPDATE agent_addresses SET ip = ? WHERE agent_id = ?').run('127.0.0.1', c.id);
   process.env.OPSCAT_ALLOW_PRIVATE_TARGETS = '1';
 
   const d = await newAgent('exp-d');

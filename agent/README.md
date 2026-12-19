@@ -183,6 +183,10 @@ listening port the inventory reports and records which ones answer.
   because a host that prefers IPv6 would otherwise never show its IPv4 address,
   and a container-published port is typically IPv4-only. A family the host has no
   route for fails quietly.
+  A source address that is private is **not stored**: it means the server's own
+  ingress hid the real one. That is the case for IPv6 clients of a server whose
+  container runtime terminates IPv6 in a userland proxy (they arrive from the
+  bridge gateway) — on such a deployment only the IPv4 address is checked.
 - **What the server connects to:** only an address it observed that way within
   the last 48 hours, only if it is a public address, and only TCP ports the
   inventory lists as bound to that address or to a wildcard, below port 32768, at

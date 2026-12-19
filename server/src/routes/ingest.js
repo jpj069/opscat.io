@@ -6,6 +6,8 @@ const q = require('../db/shim');
 const { now, sha256, clampInt, isStr, httpError } = require('../util');
 const inventory = require('../lib/inventory');
 const net = require('net');
+const { isPrivateAddress } = require('../lib/ssrf');
+const exposure = require('../engine/exposure');
 const sec = require('../security');
 const { resolveUserAgent } = require('../lib/useragent');
 const { getOrgSetting } = require('../db');
@@ -876,6 +878,15 @@ route({
   if (ip.toLowerCase().startsWith('::ffff:') && net.isIPv4(ip.slice(7))) ip = ip.slice(7);
   const family = net.isIPv4(ip) ? 4 : (net.isIPv6(ip) ? 6 : 0);
   if (!family) return { ok: true, family: null };
+  /* A private source address is not the host's address — it is a proxy hop
+   * that hid it. That is exactly what happens to every IPv6 client here: the
+   * container runtime's userland proxy accepts the IPv6 connection and hands
+   * it on over IPv4 from the bridge gateway (172.x), so the "IPv6" ping arrives
+   * looking like an IPv4 one from a private address. Stored, it OVERWROTE the
+   * host's real IPv4 address whenever it happened to land second, and the
+   * check then (rightly) refused to connect to it — the host went unchecked.
+   * So it is not stored at all; the check would never use it anyway. */
+  if (isPrivateAddress(ip) && !exposure.privateTargetsAllowed()) return { ok: true, family: null };
   await q.prepare(`INSERT INTO agent_addresses (agent_id, family, ip, seen_at) VALUES (?, ?, ?, ?)
     ON CONFLICT(agent_id, family) DO UPDATE SET ip = excluded.ip, seen_at = excluded.seen_at`)
     .run(req.agent.id, family, ip, now());

@@ -237,4 +237,4 @@ async function listForOrg(orgId, { onlyOpen = true } = {}) {
 }
 
 module.exports = { start, tick, checkAgent, dueAgents, listForOrg, candidatePorts, parsePorts, allowedPorts,
-  enabledFor, DEFAULT_ALLOWED };
+  enabledFor, privateTargetsAllowed, DEFAULT_ALLOWED };
