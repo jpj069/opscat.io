@@ -164,6 +164,8 @@ async function sendPushover(appToken, userKey, title, text, severity) {
  *    which is what keeps a vendor out of this file. A call is handed the
  *    acknowledgement TOKEN rather than a message, because a call that cannot be
  *    answered with a keypress is a robocall.
+ *  - `app` is the mobile app: a device token, delivered through Apple directly
+ *    (hosted) or through the push relay (lib/app-push.js). Free, like `push`.
  *  - `push` carries a JSON subscription rather than an address, and reports its
  *    own cost as zero — it is the one loud channel that is free.
  *
@@ -171,7 +173,7 @@ async function sendPushover(appToken, userKey, title, text, severity) {
  * caller can log what the night cost.
  */
 async function sendVia(kind, address, { title, text, severity = 0, orgId = DEFAULT_ORG_ID,
-  token = null, methodId = null, mail = null } = {}) {
+  token = null, methodId = null, mail = null, alertId = null } = {}) {
   if (kind === 'sms') {
     const r = await require('../lib/telephony').sendSms(orgId, address, text);
     return { costMicros: r.costMicros ?? null };
@@ -187,6 +189,22 @@ async function sendVia(kind, address, { title, text, severity = 0, orgId = DEFAU
     const wp = require('../lib/webpush');
     if (!wp.isSubscription(sub)) throw new Error('push subscription is unreadable');
     await wp.send(sub, { title, body: text.split('\n')[0], url: `${config.baseUrl}/app/oncall/alerts` }, methodId);
+    return { costMicros: 0 };
+  }
+  if (kind === 'app') {
+    let device = null;
+    try { device = JSON.parse(address); } catch { /* handled below */ }
+    // A lock screen has two lines. The chain's `title` is a mail subject
+    // ("[OpsCat ALERT] INC-2001 …") and the first line of `text` repeats its
+    // tail, so a caller that HAS structure (`mail`, from the on-call chain) is
+    // shown as what happened, then which record and how bad. The free-text
+    // note never travels: it may quote a log line, and a relay would read it.
+    const record = mail && Array.isArray(mail.facts) && mail.facts[0] ? String(mail.facts[0].value || '') : '';
+    const head = mail && mail.headline ? mail.headline : title;
+    const line = record ? `${record} · ${severityLabel(severity)} ${severity}` : text.split('\n')[0];
+    // The alert's id travels so a tap opens THAT alert; a test send has none
+    // and opens the list.
+    await require('../lib/app-push').send(device, { title: head, body: line, alertId, orgId }, methodId);
     return { costMicros: 0 };
   }
   if (kind === 'email') {

@@ -28,11 +28,12 @@ const { encrypt, decrypt } = require('../util');
 const plans = require('../plans');
 
 // Kinds whose address is ciphertext at rest.
-const ENCRYPTED_KINDS = ['sms', 'voice', 'push'];
+const ENCRYPTED_KINDS = ['sms', 'voice', 'push', 'app'];
 // Kinds that are metered, need verification, and are gated by plan.
 const METERED_KINDS = ['sms', 'voice'];
 // Kinds a person may register today. `push` is added by the browser through its
 // own endpoint, not by typing an address, so it is not in the typed list.
+// `app` likewise: the mobile app hands over its device token (lib/app-push.js).
 const TYPED_KINDS = ['email', 'ntfy', 'telegram', 'pushover', 'sms', 'voice'];
 
 const isEncryptedKind = (kind) => ENCRYPTED_KINDS.includes(kind);
@@ -67,6 +68,8 @@ function decodeAddress(row) {
  */
 function displayAddress(row) {
   if (row.kind === 'push') return row.label || 'this browser';
+  // A device token is as unreadable as a subscription, and as much a capability.
+  if (row.kind === 'app') return row.label || 'OpsCat app';
   return decodeAddress(row) ?? '(unreadable — the app secret changed)';
 }
 

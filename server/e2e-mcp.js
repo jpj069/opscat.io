@@ -617,6 +617,55 @@ async function main() {
   };
   const mTools = (await parse(await mMcp({ jsonrpc: '2.0', method: 'tools/list', id: 2 }, mS))).result?.tools || [];
 
+  // ── REST with a multi-org grant: /api/me and X-OpsCat-Org (mobile app) ────
+  // Until this, REST answered every OAuth token from its PRIMARY org and the
+  // rest of the grant was unreachable. The header may pick only what the grant
+  // covers AND the person is still in — the same intersection /mcp uses.
+  const meAs = async (bearer, orgHeader) => {
+    const r = await fetch(`${B}/api/me`, { headers: {
+      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      ...(orgHeader ? { 'x-opscat-org': orgHeader } : {}),
+    } });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const MT = mGrant.tok.access_token;
+  const me0 = await meAs(MT);
+  chk('GET /api/me with an OAuth token → 200', me0.status === 200, `got ${me0.status}`);
+  chk('…acting in the primary org when no header is sent', me0.body?.org?.id === org.id, me0.body?.org?.id);
+  chk('…and says how it authenticated, with its scopes',
+    me0.body?.auth === 'oauth' && (me0.body?.scopes || []).includes('write'), JSON.stringify(me0.body?.scopes));
+  chk('…and lists EXACTLY the organizations the grant covers (not the unpicked one)',
+    JSON.stringify((me0.body?.orgs || []).map((o) => o.id).sort()) === JSON.stringify([org.id, ORG_B.id, ORG_C.id].sort()),
+    JSON.stringify((me0.body?.orgs || []).map((o) => o.name)));
+  const meC = await meAs(MT, ORG_C.id);
+  chk('X-OpsCat-Org selects another org of the grant', meC.status === 200 && meC.body?.org?.id === ORG_C.id,
+    `${meC.status} ${meC.body?.org?.id}`);
+  chk('…with the role held THERE, not the primary one', meC.body?.role === 'analyst', meC.body?.role);
+  const ruleInC = await fetch(`${B}/api/rules`, {
+    method: 'POST', headers: { authorization: `Bearer ${MT}`, 'x-opscat-org': ORG_C.id, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'nope', channel: 'email' }),
+  });
+  chk('…so a lead+ write is refused in the org where the person is an analyst', ruleInC.status === 403, `got ${ruleInC.status}`);
+  chk('…and wrote nothing there', (await q.prepare(
+    'SELECT COUNT(*) c FROM alert_rules WHERE org_id = ?').get(ORG_C.id)).c === 0);
+  const meD = await meAs(MT, ORG_D.id);
+  chk('an org the person is IN but the grant does not cover → 403, not the primary org',
+    meD.status === 403, `got ${meD.status} ${meD.body?.org?.id || ''}`);
+  const meF = await meAs(MT, ORG_F.id);
+  chk('an org the person is not in → 403', meF.status === 403, `got ${meF.status}`);
+  // A grant of its own: `AT` from the sections above has been rotated away by now.
+  const solo = await authorize(await mkClient('Solo'), [org.id]);
+  chk('(a single-org token works without the header)', (await meAs(solo.tok?.access_token)).status === 200);
+  const meSingle = await meAs(solo.tok?.access_token, ORG_B.id);
+  chk('a single-org token cannot be steered into another membership → 403', meSingle.status === 403, `got ${meSingle.status}`);
+  const meKey = await meAs(apiKey, ORG_B.id);
+  chk('an API key ignores the header and stays in its own org',
+    meKey.status === 200 && meKey.body?.org?.id === org.id && meKey.body?.auth === 'apikey' && meKey.body?.orgs?.length === 1,
+    `${meKey.status} ${meKey.body?.org?.id} ${meKey.body?.auth}`);
+  const meSess = await fetch(`${B}/api/me`, { headers: { cookie } });
+  chk('a browser session can read /api/me too', meSess.status === 200 && (await meSess.json()).auth === 'session', `got ${meSess.status}`);
+  chk('no credential → 401', (await meAs(null)).status === 401);
+
   const evTool = mTools.find((t) => t.name === 'opscat_list_events');
   chk('with several orgs EVERY tool takes `organization`',
     mTools.filter((t) => t.name !== 'opscat_list_organizations')
@@ -740,6 +789,11 @@ async function main() {
     (await rList()).count === 3);
 
   await removeMembership(user.id, ORG_B.id);
+  const meGone = await meAs(MT, ORG_B.id);
+  chk('REST: an org the person was REMOVED from is refused on the next request, same token',
+    meGone.status === 403, `got ${meGone.status}`);
+  chk('…and has left the list /api/me offers',
+    !((await meAs(MT)).body?.orgs || []).some((o) => o.id === ORG_B.id));
   const afterDrop = await rList();
   chk('losing ONE membership drops exactly that organization',
     afterDrop.count === 2 && !afterDrop.organizations.some((o) => o.name === ORG_B.name),

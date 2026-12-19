@@ -20,6 +20,9 @@ const cases = require('../lib/cases');
 const chain = require('../engine/alert-chain');
 const { createRouteRegistrar, ApiProblem } = require('../lib/route-schema');
 const S = require('../schemas/ops');
+const oauth = require('../lib/oauth');
+const orgAvatar = require('../lib/org-avatar');
+const { listMemberships } = require('../db');
 
 const router = express.Router();
 router.use(sec.requireSessionOrToken);
@@ -108,6 +111,34 @@ async function sparksFor(rows) {
 // generating the spec is that it never guesses. Same call as /v1/agents/update,
 // which serves JavaScript.
 router.get('/stream', (req, res) => hub.handler(req, res, req.orgId));
+
+// ---- who am I (Bearer-capable) ----
+// The mobile app's first call. /api/auth/me cannot serve it: that router is
+// session-only because it mints credentials, and it should stay that way.
+route({
+  method: 'get', path: '/me',
+  summary: 'The caller, the active organization and the organizations this credential covers',
+  description: 'Works with a session, an OAuth access token or an `api` key. An OAuth token acts in its primary '
+    + 'organization unless `X-OpsCat-Org` names another one its grant covers; `orgs` lists the choices.',
+  tags: ['Team'], auth: 'session',
+  responses: { 200: S.MeResponse },
+}, async ({ req }) => {
+  const u = req.user;
+  let rows;
+  if (req.authKind === 'oauth') rows = await oauth.resolveOrgs(u.id, req.oauthToken);
+  else if (req.authKind === 'apikey') rows = [{ org_id: req.org.id, name: req.org.name, role: u.role }];
+  else rows = await listMemberships(u.id);
+  return {
+    user: { id: u.id ?? null, name: u.name, email: u.email, color: u.color ?? null },
+    org: { id: req.org.id, name: req.org.name },
+    role: u.role,
+    auth: req.authKind || 'session',
+    scopes: req.authKind === 'oauth' ? String(req.oauthToken.scopes || '').split(',').filter(Boolean) : null,
+    orgs: await Promise.all(rows.map(async (m) => ({
+      id: m.org_id, name: m.name, role: m.role, avatar: await orgAvatar.dtoFor(m.org_id, m.name),
+    }))),
+  };
+});
 
 // ---- team roster (lightweight; any session) ----
 // Assignee pickers need names/colors without exposing emails or last-seen —

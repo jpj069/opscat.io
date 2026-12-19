@@ -56,6 +56,17 @@ CSRF protects cookie auth. Account, API-key, billing, organization and super-adm
 endpoints stay **session-only**: a credential that can mint another credential is a
 privilege-escalation path.
 
+**`GET /api/me`** → `{user:{id,name,email,color}, org:{id,name}, role, auth:'session'|'oauth'|'apikey', scopes[]|null, orgs:[{id,name,role,avatar}]}`
+— the first call for a client that is not the web UI (the mobile app). `/api/auth/me` and
+`/api/auth/orgs` stay session-only; this answers the same two questions for a Bearer caller.
+`orgs` is what THIS credential can act in right now: for an OAuth token, its grant
+intersected with the current memberships.
+
+**`X-OpsCat-Org: <org id>`** — an OAuth token acts in its primary organization unless this
+header names another one its grant covers. An organization outside the grant, or one the
+person has left, is a **403** — never a silent answer from the primary org. API keys
+ignore the header (a key belongs to one org).
+
 **MCP server** (`POST/GET/DELETE /mcp`, Streamable HTTP, MCP revision 2025-11-25).
 Authenticated with an OAuth 2.1 Bearer token; the authorization server lives on the same
 origin (`/oauth/register` RFC 7591 · `/oauth/authorize` PKCE S256 only · `/oauth/token` ·
@@ -297,6 +308,8 @@ response schema. What follows is the reasoning behind them.
   - Pipeline events raised by the chain: **`alert_exhausted`** and **`alert_undeliverable`** (both severity 85). A `policy` rule may not target those or `oncall_gap` — the refusal is recorded in the notification log.
   - **Loud channels (slice 3).** `POST /api/oncall/me/methods` now accepts `sms` and `voice`; the number must be international format (`+4915112345678`) and is stored **encrypted**. `POST /api/oncall/me/methods/:id/verify` sends a six-digit code by SMS (hashed at rest, 15-minute TTL); `POST .../verify/confirm` `{code}` — a wrong code counts, five spend it (429), and an expired one is refused. An unverified sms/voice method is never used, and `GET /api/oncall/me` reports `blockedReason` in the same words the delivery log uses. `POST /api/oncall/me/methods/:id/test` sends a test through the REAL delivery path.
   - `GET /api/oncall/me/push-key` → the VAPID public key (stored once — regenerating it silently invalidates every browser). `POST /api/oncall/me/push` `{subscription, label}` registers a browser as a `push` contact method, encrypted at rest and deduped by endpoint. On iOS Safari a subscription cannot be created at all until the site is installed to the Home Screen.
+  - **The mobile app as a contact method (kind `app`).** `GET /api/oncall/me/app-push` → `{available, platforms}` — asked by the app BEFORE its permission screen; `available` is false on a server with neither an Apple key nor a push relay (`OPSCAT_PUSH_RELAY_URL`). `POST /api/oncall/me/app-push` `{platform:'ios', token, environment?:'production'|'sandbox', label?}` → 201 `{id}`, or 200 `{id, already:true}` for a token that is already registered (the app calls it at every start); 400 for a malformed token and **400 while the server cannot deliver** — a method that takes a device and rings nothing is refused, not stored. The token is encrypted at rest and shown to its owner only as its label. Remove it with `DELETE /api/oncall/me/methods/:id` (the app does on sign-out). A notification carries `{title, body, alertId, orgId, server}`: what happened, the record and severity, and enough for a tap to open that alert — never the alert's free-text note.
+  - `POST /v1/push/relay` (hosted service only; 404 elsewhere) — `{device:{platform, token, environment}, notification:{title, body?, alertId?, orgId?, server?}}` → 200 `{ok:true}`, **410 `{gone:true}`** when Apple has retired the device (the sender deletes it), 502 with Apple's reason otherwise. No credential: the device token is the capability; rate-limited per sender and per device. This is how a self-hosted OpsCat reaches the app.
   - `GET /v/:token/twiml` and `GET /v/:token/ncco` answer the provider's call flow — speak the alert, then gather one digit — and **do not acknowledge**: the provider fetches them before the phone rings. `POST /v/:token/digits` (Twilio, form) and `POST /v/:token/digits-json` (Vonage) acknowledge only on the digit `1`. Twilio's request signature is verified when that provider is configured.
   - `GET/PUT /api/admin/telephony` (admin) — `{provider:'twilio'|'vonage'|'webhook'|'', account, secret, from, webhookUrl, priceSmsMicros, priceVoiceMicros}`. The secret is stored encrypted and **never returned**; GET reports `hasSecret` and `configured`. A `webhook` gateway receives `POST {source, kind:'sms'|'voice', to, text, ackUrl}` through `safeFetch` and may answer `{id, price}`.
   - Plan features **`sms`** and **`voice`** from `pro` up — the only two in On-Call. Everything else, including the whole escalation chain, is ungated on every tier and in the community edition. The check happens at SEND time against the alert's org, because a contact method belongs to the person and the same human may be on call for two orgs.

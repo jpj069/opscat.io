@@ -259,7 +259,7 @@ async function sendOne(alert, subject, user, entry, token) {
   // message, because the provider fetches a call flow that speaks AND listens.
   return alerts.sendVia(entry.kind, resolved.address, {
     title, text, severity: subject.severity, orgId: alert.org_id,
-    token, methodId: entry.id ?? null, mail,
+    token, methodId: entry.id ?? null, mail, alertId: alert.id,
   });
 }
 

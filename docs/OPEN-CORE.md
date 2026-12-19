@@ -50,6 +50,12 @@ deployments.
   monitor wall AND the transcription/insight pipeline; self-hosters bring their own
   voice/LLM provider keys. The hosted Cloud gates it by plan (`bridge`,
   Business+); its concept docs stay private, the code does not.
+- **App push** — the client half is core (`server/src/lib/app-push.js`: the `app` contact
+  method and the relay client), the Apple sender and the relay endpoint are EE
+  (`server/src/ee/apns.js`). There is one OpsCat app in the store and Apple delivers only
+  for its signer's key, so a community server reaches a phone through a relay — and only
+  when its operator sets `OPSCAT_PUSH_RELAY_URL`. Unset (the default) it contacts nobody
+  and refuses to register a phone; set, the relay sees each alert's title and record label.
 - **Enterprise Edition** — `server/src/ee/**`, the super-admin / billing / oauth /
   self-service-org (`routes/orgs.js`) routes, and the managed sensor fleet (superadmin
   fleet console + platform credentials). BYO-cloud provisioning (`server/src/providers/`,

@@ -126,6 +126,12 @@ services:
       - OPSCAT_ALLOW_PRIVATE_TARGETS=${OPSCAT_ALLOW_PRIVATE_TARGETS:-0}
       # VAPID `sub` for Web Push — a real mailbox the push services can reach
       - OPSCAT_PUSH_CONTACT=${OPSCAT_PUSH_CONTACT:-}
+      # App push: opt-in. Set it to a push relay to ring the OpsCat mobile app;
+      # the relay then sees the title and first line of each alert. Empty (the
+      # default) = this server contacts nobody and phones cannot register. The
+      # OPSCAT_APNS_* variables of the cloud file are absent on purpose: the
+      # community image carries no Apple sender.
+      - OPSCAT_PUSH_RELAY_URL=${OPSCAT_PUSH_RELAY_URL:-}
       - OPSCAT_GRID_HOST=${OPSCAT_GRID_HOST:-radar.opscat.io}
       - OPSCAT_STATUS_HOST=${OPSCAT_STATUS_HOST:-}
       - OPSCAT_GRID_PUBLISHED=${OPSCAT_GRID_PUBLISHED:-0}

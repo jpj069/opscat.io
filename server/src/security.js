@@ -207,9 +207,25 @@ async function bearerPrincipal(req, res, next, token) {
     if (!scopes.includes(needed)) return httpError(res, 403, `token lacks scope '${needed}'`);
     const user = await getUser.get(tok.user_id);
     if (!user || !user.active) return httpError(res, 401, 'account disabled');
-    const membership = await getMembership(user.id, tok.org_id);
+    // Which organization? The token's primary one, unless the caller names
+    // another with X-OpsCat-Org. A grant can cover several (the consent screen
+    // offers them), and until the mobile app nothing on REST could reach any
+    // but the first. The header may only pick an org the GRANT covers and the
+    // person is still a member of — `resolveOrgs` is that intersection, and it
+    // is recomputed per request for the reason written above it. An org
+    // outside it is a 403 and never a silent fall back to the primary: a
+    // client that asked for org B and was answered from org A would show one
+    // tenant's alerts under another's name.
+    let orgId = tok.org_id;
+    const asked = String(req.headers['x-opscat-org'] || '').trim();
+    if (asked && asked !== tok.org_id) {
+      const covered = await oauth.resolveOrgs(user.id, tok);
+      if (!covered.some((m) => m.org_id === asked)) return httpError(res, 403, 'token does not cover that organization');
+      orgId = asked;
+    }
+    const membership = await getMembership(user.id, orgId);
     if (!membership) return httpError(res, 403, 'no organization membership');
-    const o = await org(tok.org_id);
+    const o = await org(orgId);
     if (!o) return httpError(res, 401, 'organization missing');
     if (o.status === 'suspended' && !user.is_super_admin) return httpError(res, 403, 'organization suspended');
     if (!apiTokenLimiter.allow(`t${tok.id}`)) return httpError(res, 429, 'rate limit exceeded');
@@ -218,6 +234,7 @@ async function bearerPrincipal(req, res, next, token) {
     req.org = o;
     req.orgId = o.id;
     req.authKind = 'oauth';
+    req.oauthToken = tok;
     return next();
   }
 

@@ -19,6 +19,7 @@ const chain = require('../engine/alert-chain');
 const contacts = require('../lib/contacts');
 const telephony = require('../lib/telephony');
 const webpush = require('../lib/webpush');
+const appPush = require('../lib/app-push');
 const alerts = require('../engine/alerts');
 const { createRouteRegistrar, ApiProblem, withStatus } = require('../lib/route-schema');
 const S = require('../schemas/oncall');
@@ -806,6 +807,51 @@ route({
     VALUES (?, 'push', ?, ?, ?, ?, ?)`)
     .insert(req.user.id, enc.address, enc.encrypted, label, now(), now());
   sec.audit(req.user.id, 'contact_method_add', 'push', req.orgId);
+  return { id };
+});
+
+// ---- the mobile app as a contact method (lib/app-push.js) -------------------
+// Asked BEFORE the app shows its permission screen: a phone that grants
+// notifications to a server that cannot ring it has been asked for nothing.
+route({
+  method: 'get', path: '/me/app-push',
+  summary: 'Can this server ring the mobile app?',
+  description: '`available` is false on a server with neither an Apple key nor a push relay configured '
+    + '(OPSCAT_PUSH_RELAY_URL). `platforms` lists what can be registered.',
+  tags: ['On-Call'], auth: 'session',
+  responses: { 200: S.AppPushInfo },
+}, async () => ({ available: appPush.available(), platforms: appPush.PLATFORMS }));
+
+route({
+  method: 'post', path: '/me/app-push',
+  summary: 'Register this phone (the OpsCat mobile app) for alerts',
+  description: 'One row per device token. The app calls this at every start, because the system may hand out a new '
+    + 'token at any time; a token that is already registered answers 200 with already:true instead of a twin that '
+    + 'would ring the phone twice on every rung. Refused with 400 while the server cannot deliver.',
+  tags: ['On-Call'], auth: 'session',
+  body: S.AppPushRegisterBody,
+  successStatus: 201,
+  responses: { 201: S.PushSubscribed, 200: S.PushSubscribed, 400: S.ErrorResponse },
+}, async ({ req }) => {
+  const b = req.body || {};
+  const device = { platform: b.platform, token: typeof b.token === 'string' ? b.token.toLowerCase() : b.token, environment: b.environment || 'production' };
+  if (!appPush.isDevice(device)) throw new ApiProblem(400, 'bad device');
+  // A method that accepts a phone and then rings nothing is the failure this
+  // module exists to prevent — so no transport means no registration.
+  if (!appPush.available()) throw new ApiProblem(400, 'app push is not configured on this server');
+  const label = isStr(b.label, 40) ? b.label.trim() : 'OpsCat app';
+  for (const m of await qMethods.all(req.user.id)) {
+    if (m.kind !== 'app') continue;
+    const existing = contacts.decodeAddress(m);
+    let prior = null;
+    try { prior = existing ? JSON.parse(existing) : null; } catch { /* an unreadable row is not this device */ }
+    if (prior && prior.token === device.token) return withStatus(200, { id: m.id, already: true });
+  }
+  const enc = contacts.encodeAddress('app', JSON.stringify(device));
+  const id = await q.prepare(`INSERT INTO contact_methods (user_id, kind, address, encrypted, label, verified_at, created_at)
+    VALUES (?, 'app', ?, ?, ?, ?, ?)`)
+    .insert(req.user.id, enc.address, enc.encrypted, label, now(), now());
+  sec.audit(req.user.id, 'contact_method_add', 'app', req.orgId);
   return { id };
 });
 

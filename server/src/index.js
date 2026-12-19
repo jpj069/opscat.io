@@ -35,6 +35,10 @@ app.use(require('./routes/public'));
 // open ingest surface (API-key / agent-token / probe-key auth)
 app.use('/v1', require('./routes/heartbeat')); // public ping, token-in-URL auth
 app.use('/v1', require('./routes/ingest'));
+// The push relay a self-hosted OpsCat reaches a phone through. EE: the module
+// holds the Apple sender and is absent from the community build, where there
+// is nothing to relay with. It answers 404 itself while no key is configured.
+try { app.use(require('./ee/apns').router); } catch (e) { /* EE module absent */ }
 
 // API contract: the spec generated from the zod schemas that validate the
 // traffic (lib/openapi.js), and a server-rendered reference for humans. Public

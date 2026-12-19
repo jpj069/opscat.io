@@ -113,7 +113,20 @@ module.exports = {
   // `sub`). It must be a real mailbox; lib/webpush.js falls back to
   // ops@<baseUrl host> so a fresh install is not broken by an unset variable.
   pushContact: process.env.OPSCAT_PUSH_CONTACT || null,
+  // App push (lib/app-push.js). A relay that holds the Apple key; unset means
+  // this server contacts nobody, and registering a phone is refused. The hosted
+  // service talks to Apple itself (apns below) and IS the relay for the rest.
+  pushRelayUrl: (process.env.OPSCAT_PUSH_RELAY_URL || '').trim() || null,
   // --- Enterprise edition config (cloud) ---
+  // Apple Push Notification service: the .p8 key (PEM or base64 of it), its key
+  // id, the team id, and the app's bundle id as the topic. `host` is a harness hook.
+  apns: {
+    key: process.env.OPSCAT_APNS_KEY || null,
+    keyId: process.env.OPSCAT_APNS_KEY_ID || null,
+    teamId: process.env.OPSCAT_APNS_TEAM_ID || null,
+    topic: process.env.OPSCAT_APNS_TOPIC || 'de.hugolabs.opscat',
+    host: process.env.OPSCAT_APNS_HOST || null,
+  },
   stripe: {
     secretKey: process.env.STRIPE_SECRET_KEY || null,
     webhookSecret: process.env.STRIPE_WEBHOOK_SECRET || null,

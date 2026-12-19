@@ -786,7 +786,7 @@ const METHOD_KINDS: [ContactMethodKind, string, string][] = [
   ['pushover', 'Pushover user key', 'uQiRzpo4DXghDmr9…'],
 ];
 const kindLabel = (k: string) =>
-  (k === 'push' ? 'Push' : METHOD_KINDS.find(([v]) => v === k)?.[1] ?? k);
+  (k === 'push' ? 'Push' : k === 'app' ? 'Mobile app' : METHOD_KINDS.find(([v]) => v === k)?.[1] ?? k);
 const METERED = ['sms', 'voice'];
 
 function MyOnCallTab() {

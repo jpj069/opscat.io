@@ -70,6 +70,30 @@ const TeamMemberSchema = z.object({
   role: z.string().describe('viewer | analyst | lead | admin'),
 });
 
+/* GET /api/me — the one call a client that is NOT the web UI needs first.
+ * /api/auth/me and /api/auth/orgs are session-only on purpose (that router can
+ * mint credentials); this answers the same two questions for a Bearer caller
+ * and nothing else. `orgs` is what THIS credential can act in right now, which
+ * for a token is its grant intersected with the memberships. */
+const MeResponse = z.object({
+  user: z.object({
+    id: z.string().nullable(),
+    name: z.string(),
+    email: z.string(),
+    color: z.string().nullable(),
+  }),
+  org: z.object({ id: z.string(), name: z.string() }),
+  role: z.string().describe('The caller\'s role in `org`: viewer | analyst | lead | admin'),
+  auth: z.string().describe('session | oauth | apikey'),
+  scopes: z.array(z.string()).nullable().describe('OAuth scopes of the token; null for a session or an API key.'),
+  orgs: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    role: z.string(),
+    avatar: z.unknown().describe('Initials, colour and optional image — lib/org-avatar.js'),
+  })).describe('Organizations this credential can act in. Pick one with the X-OpsCat-Org header (OAuth tokens).'),
+});
+
 const LogLineSchema = z.object({
   ts: z.number().describe('Epoch ms.'),
   device: z.string().nullable(),
@@ -460,6 +484,7 @@ module.exports = {
   MaintenanceSchema, MaintenanceCreateBody, CreatedIdResponse,
   StatusReportsResponse, AssetSchema,
   IncidentSchema, IncidentCreateBody, IncidentStatusBody, IncidentPatchBody,
+  MeResponse,
   TeamListResponse, EventListResponse, CaseListResponse, LogListResponse,
   RuleListResponse, NotificationListResponse, HeartbeatListResponse,
   MaintenanceListResponse, AssetListResponse, IncidentListResponse,

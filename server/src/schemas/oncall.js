@@ -257,7 +257,7 @@ const AlertSuppressed = z.object({
 
 const ContactMethodSchema = z.object({
   id: z.number().int(),
-  kind: z.string().describe('email | sms | voice | push | ntfy | …'),
+  kind: z.string().describe('email | sms | voice | push | app | ntfy | …'),
   address: z.string().describe('MASKED. The full address is never returned, to anyone.'),
   label: z.string().nullable(),
   verifiedAt: z.number().nullable(),
@@ -322,6 +322,18 @@ const PushSubscribeBody = z.object({
 const PushSubscribed = z.object({
   id: z.number().int(),
   already: z.literal(true).optional().describe('Set when this browser was already subscribed — one row per endpoint, or every rung rings it twice.'),
+});
+
+const AppPushInfo = z.object({
+  available: z.boolean().describe('False while this server has neither an Apple key nor a push relay — a phone cannot be registered then.'),
+  platforms: z.array(z.string()).describe('Platforms that can be registered today.'),
+});
+
+const AppPushRegisterBody = z.object({
+  platform: handledRequired({ type: 'string', enum: ['ios'], description: 'The phone\'s platform.' }),
+  token: handledRequired({ type: 'string', description: 'The device token the system handed the app (hex).' }),
+  environment: handled({ type: 'string', enum: ['production', 'sandbox'], default: 'production', description: 'Apple\'s push environment the build was signed for. TestFlight and the App Store are production.' }),
+  label: handled({ type: 'string', maxLength: 40, default: 'OpsCat app', description: 'What the owner sees in their list, e.g. the phone\'s name.' }),
 });
 
 const MethodTestResponse = z.object({
@@ -406,6 +418,7 @@ module.exports = {
   AlertSchema, AlertListResponse, AlertsQuery, RaiseAlertBody, AlertSuppressed,
   MeResponse, MethodCreateBody, MethodCreated, VerifySentResponse, VerifyConfirmBody,
   PushKeyResponse, PushSubscribeBody, PushSubscribed, MethodTestResponse,
+  AppPushInfo, AppPushRegisterBody,
   RulesBody, RulesWritten,
   OncallAnalyticsQuery, OncallAnalyticsResponse,
 };

@@ -523,7 +523,7 @@ export interface AlertRow {
   attempts?: AlertAttempt[];
 }
 
-export type ContactMethodKind = 'email' | 'ntfy' | 'telegram' | 'pushover' | 'sms' | 'voice' | 'push';
+export type ContactMethodKind = 'email' | 'ntfy' | 'telegram' | 'pushover' | 'sms' | 'voice' | 'push' | 'app';
 export interface ContactMethod {
   id: number; kind: ContactMethodKind; address: string; label: string;
   verifiedAt: number | null; createdAt: number;
