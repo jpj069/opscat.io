@@ -849,6 +849,65 @@ async function main() {
   // Put the seat back: later sections must not inherit a user with no org.
   await addMembership(user.id, org.id, 'admin');
 
+  // ── "Use a different account" on the consent screen ──────────────────────
+  // The mobile app opens this page in the system browser and so inherits
+  // whoever is signed in there. Until this button existed the page offered
+  // that person Authorize or Cancel for an account they did not mean, and
+  // signing out IN THE APP could not help — the browser session is not the
+  // app's to end. Driven with sessions of its own, so the one every other
+  // section uses is not the one being thrown away.
+  const mkSid = async () => {
+    const id = crypto.randomBytes(32).toString('hex');
+    const at = Date.now();
+    await q.prepare(`INSERT INTO sessions (id, user_id, active_org_id, csrf, created_at, last_used_at, ip, user_agent)
+      VALUES (?,?,?,?,?,?,?,?)`).run(id, user.id, org.id, crypto.randomBytes(16).toString('hex'), at, at, '127.0.0.1', 'e2e-switch');
+    return id;
+  };
+  const hasSid = async (id) => !!(await q.prepare('SELECT 1 AS x FROM sessions WHERE id = ?').get(id));
+  const swClient = await mkClient('Switcher');
+  const swChallenge = crypto.createHash('sha256').update(crypto.randomBytes(32)).digest('base64url');
+  const swUrl = new URL(`${B}/oauth/authorize`);
+  for (const [k, val] of Object.entries({
+    response_type: 'code', client_id: swClient.client_id, redirect_uri: 'http://127.0.0.1:9999/cb',
+    code_challenge: swChallenge, code_challenge_method: 'S256', scope: 'read', resource: `${config.baseUrl}/mcp`,
+    state: 'sw-state-1',
+  })) swUrl.searchParams.set(k, val);
+  const sidA = await mkSid();
+  const sidB = await mkSid();
+  const swHtml = await (await fetch(swUrl, { headers: { cookie: `opscat_sid=${sidA}` } })).text();
+  chk('the consent screen offers "Use a different account"',
+    /name="decision" value="switch"/.test(swHtml) && swHtml.includes('Use a different account'));
+  const swTicket = /name="ticket" value="([^"]+)"/.exec(swHtml)?.[1];
+  const swPost = (sidX) => fetch(`${B}/oauth/authorize/consent`, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `opscat_sid=${sidX}` },
+    body: new URLSearchParams({ ticket: swTicket, decision: 'switch' }), redirect: 'manual',
+  });
+  // The ticket is bound to the session it was rendered for: another session
+  // presenting it must not be signed out by it.
+  const swForeign = await swPost(sidB);
+  chk('a ticket from another session cannot sign THIS session out',
+    swForeign.status === 403 && await hasSid(sidB) && await hasSid(sidA), String(swForeign.status));
+  const sw = await swPost(sidA);
+  const swLoc = sw.headers.get('location') || '';
+  chk('switching answers a redirect to the login page', sw.status === 302 && swLoc.startsWith('/app/?next='), `${sw.status} ${swLoc}`);
+  chk('…the browser session is GONE, not merely forgotten by the browser', !(await hasSid(sidA)));
+  chk('…and its cookie is cleared', /opscat_sid=;.*Max-Age=0/.test(sw.headers.get('set-cookie') || ''), sw.headers.get('set-cookie'));
+  chk('…no other session of the same person is touched', await hasSid(sidB) && await hasSid(sid));
+  const swNext = new URL(decodeURIComponent(swLoc.slice('/app/?next='.length)), B);
+  chk('…and the SAME authorization request comes back after sign-in',
+    swNext.pathname === '/oauth/authorize'
+      && ['response_type', 'client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'scope', 'resource', 'state']
+        .every((k) => swNext.searchParams.get(k) === swUrl.searchParams.get(k)),
+    swNext.toString());
+  chk('…with no code issued on the way', !swLoc.includes('code=') && !swNext.searchParams.get('code'));
+  // Signed in again (as anyone): the rebuilt request renders a consent screen.
+  const swAgain = await fetch(swNext, { headers: { cookie: `opscat_sid=${sidB}` } });
+  chk('the rebuilt request is a valid authorization request', swAgain.status === 200
+    && /name="ticket" value="/.test(await swAgain.text()), String(swAgain.status));
+  const swDead = await fetch(swUrl, { headers: { cookie: `opscat_sid=${sidA}` }, redirect: 'manual' });
+  chk('the old cookie is anonymous now: authorize bounces to the login page',
+    swDead.status === 302 && (swDead.headers.get('location') || '').startsWith('/app/?next='), String(swDead.status));
+
   // (no row cleanup: the whole database goes with the temp directory)
   report();
 }

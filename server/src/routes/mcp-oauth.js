@@ -37,6 +37,7 @@ const authorizeLimiter = new RateLimiter({ perMinute: 20, burst: 30 });
 const tokenLimiter = new RateLimiter({ perMinute: 60, burst: 60 });
 
 const getSessionRow = store.prepare('SELECT * FROM sessions WHERE id = ?');
+const delSession = store.prepare('DELETE FROM sessions WHERE id = ?');
 const getUserRow = store.prepare('SELECT id, org_id, email, name, active FROM users WHERE id = ?');
 
 // Resolve the browser session WITHOUT answering the request — the authorize
@@ -192,6 +193,8 @@ function renderPage(res, status, title, bodyHtml) {
   button{flex:1;border:none;border-radius:6px;padding:10px 16px;font:600 13px Inter,system-ui,sans-serif;cursor:pointer}
   button.ok{background:#238636;color:#fff}
   button.no{background:#21262d;color:#c9d1d9}
+  button.switch{width:100%;margin-top:14px;background:none;border:none;color:#58a6ff;font:13px Inter,system-ui,sans-serif;
+    padding:10px 0;cursor:pointer}
   .err{color:#f85149}
 </style></head><body><div class="card">${bodyHtml}</div></body></html>`);
 }
@@ -287,6 +290,7 @@ router.get('/oauth/authorize', async (req, res) => {
         <button class="no" type="submit" name="decision" value="deny">Cancel</button>
         <button class="ok" type="submit" name="decision" value="allow">Authorize</button>
       </div>
+      <button class="switch" type="submit" name="decision" value="switch">Use a different account</button>
     </form>`);
 });
 
@@ -301,6 +305,25 @@ router.post('/oauth/authorize/consent', async (req, res) => {
   if (!ctx || ctx.sid !== t.sid) {
     return renderPage(res, 403, 'Session mismatch',
       '<h1>Session mismatch</h1><p class="err">Sign in again and restart the connection from your client.</p>');
+  }
+
+  // "Use a different account". A client that opens this page in the system
+  // browser (the mobile app) inherits whoever is signed in there, and until this
+  // existed the page offered that person no way out: Authorize or Cancel, for an
+  // account they did not mean. It ends THIS browser session — there is no way to
+  // be two people in one cookie jar — and re-enters the same authorization
+  // request through the login page. The request is rebuilt from the TICKET, which
+  // is signed and bound to this session, never from anything the form carries.
+  if (b.decision === 'switch') {
+    await delSession.run(ctx.sid);
+    sec.clearSessionCookie(res);
+    const again = new URLSearchParams({
+      response_type: 'code', client_id: t.c, redirect_uri: t.r,
+      code_challenge: t.ch, code_challenge_method: 'S256',
+      scope: t.s.join(' '), resource: t.res,
+    });
+    if (t.st) again.set('state', t.st);
+    return res.redirect(302, `/app/?next=${encodeURIComponent(`/oauth/authorize?${again}`)}`);
   }
 
   const u = new URL(t.r);
