@@ -351,7 +351,8 @@ function NotificationsTab({ d, isAdmin, canEdit }:
     <>
       <Card title="Sender addresses">
         <CardNote>From addresses for outgoing mail. Auth mail falls back to the alert
-          address when it is left empty.</CardNote>
+          address when it is left empty. On the hosted service alert mail always leaves from
+          the OpsCat address; only the display name you enter here is used.</CardNote>
         {d.settings === null ? <FormSkeleton rows={2} /> : (
           <>
             <TextRow d={d} isAdmin={isAdmin} k="alert_email_from" label="Alert email from"
@@ -1136,6 +1137,16 @@ function AiCard() {
 // phase 2). Same contract as AiCard: OpenAI-compatible /audio/transcriptions,
 // key write-only, platform default applies when empty.
 function VoiceCard() {
+  const app = useApp();
+  // '0' is the only value that means off; unset is on (the server's default).
+  const [txOn, setTxOn] = useState(app.settings.bridge_transcription !== '0');
+  useEffect(() => { setTxOn(app.settings.bridge_transcription !== '0'); }, [app.settings.bridge_transcription]);
+  const toggleTx = async () => {
+    const next = !txOn;
+    setTxOn(next);
+    try { await api.patch('/api/admin/settings', { bridge_transcription: next ? '1' : '0' }); }
+    catch { setTxOn(!next); }
+  };
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
@@ -1191,6 +1202,15 @@ function VoiceCard() {
         The API key is stored encrypted and never shown again.</CardNote>
       {status === null ? <FormSkeleton rows={3} /> : (
         <>
+          <Row label="Live transcript">
+            <span className="row" style={{ gap: 8 }}>
+              <Toggle on={txOn} onClick={toggleTx} />
+              <span className="text-xs text-text3">
+                {txOn ? 'New Bridge rooms send speech to the provider below.'
+                  : 'New Bridge rooms send no speech anywhere.'} A room that is already open keeps its setting.
+              </span>
+            </span>
+          </Row>
           <Row label="Base URL">
             <HostInput className="mono" value={baseUrl} placeholder="https://api.openai.com/v1"
               onChange={(e) => { setBaseUrl(e.target.value); setDirty(true); }} width="100%" />

@@ -443,11 +443,27 @@ async function pageOfResult(r) {
   return r && r.pageId ? pages.pageById(r.pageId) : null;
 }
 
+const CONFIRM_GONE = '<p>This confirmation link is no longer valid. You can simply subscribe again on the status page.</p>';
+
+// Two-step, like the unsubscribe below and for the mirror-image reason: a mail
+// scanner GETs every link in a message, so a one-request GET confirm lets a
+// stranger subscribe somebody else's address and have that person's own mail
+// gateway "confirm" it. The link shows a button; the button confirms.
+async function handleConfirmForm(req, res) {
+  const token = req.query.token;
+  const page = await subscribers.pageForPendingToken(token);
+  if (!page) return miniPage(res, await subscribers.pageForToken(token), 'Link invalid or expired', CONFIRM_GONE);
+  return miniPage(res, page, 'Confirm your subscription',
+    `<form method="post" action="/status/confirm"><input type="hidden" name="token" value="${esc(token)}">
+<p>Confirm that you want an e-mail whenever a published incident on this page changes.</p>
+<button type="submit">Confirm subscription</button></form>`);
+}
+
 async function handleConfirm(req, res) {
-  const r = await subscribers.confirm(req.query.token);
+  const token = (req.body || {}).token;
+  const r = await subscribers.confirm(token);
   if (!r) {
-    return miniPage(res, await subscribers.pageForToken(req.query.token), 'Link invalid or expired',
-      '<p>This confirmation link is no longer valid. You can simply subscribe again on the status page.</p>');
+    return miniPage(res, await subscribers.pageForToken(token), 'Link invalid or expired', CONFIRM_GONE);
   }
   const page = await pageOfResult(r);
   return miniPage(res, page, 'Subscription confirmed',
@@ -459,7 +475,10 @@ async function handleConfirm(req, res) {
 // unsubscribe would let a corporate link-checker silently remove its users.
 async function handleUnsubscribeForm(req, res) {
   const q = req.query;
-  const page = q.token ? await subscribers.pageForToken(q.token) : await subscribers.pageForRowId(q.id);
+  // The page is looked up only for a link that is genuinely ours: `id` is a
+  // small integer, and rendering a page's branding for any number somebody
+  // counts through says which pages have subscribers — private ones included.
+  const page = q.token ? await subscribers.pageForToken(q.token) : await subscribers.pageForRowId(q.id, q.sig);
   const fields = q.token
     ? `<input type="hidden" name="token" value="${esc(q.token)}">`
     : `<input type="hidden" name="id" value="${esc(q.id || '')}"><input type="hidden" name="sig" value="${esc(q.sig || '')}">`;
@@ -504,7 +523,8 @@ domainRoutes.get('/favicon', (req, res) => sendAsset(req, res, req.statusPage, '
 domainRoutes.get('/favicon.ico', (req, res) => sendAsset(req, res, req.statusPage, 'favicon'));
 domainRoutes.post('/report', (req, res) => handleReport(req, res, req.statusPage, '/'));
 domainRoutes.post('/subscribe', (req, res) => handleSubscribe(req, res, req.statusPage, '/'));
-domainRoutes.get('/confirm', handleConfirm);
+domainRoutes.get('/confirm', handleConfirmForm);
+domainRoutes.post('/confirm', handleConfirm);
 domainRoutes.get('/unsubscribe', handleUnsubscribeForm);
 domainRoutes.post('/unsubscribe', handleUnsubscribe);
 
@@ -512,7 +532,13 @@ router.use(async (req, res, next) => {
   const page = await pages.pageByDomain(req.hostname || req.headers.host);
   if (!page) return next();
   req.statusPage = page;
-  return domainRoutes(req, res, next);
+  /* Anything the sub-router does not know is a 404 ON THIS HOST, never the rest
+   * of the application. Falling through put the whole console — the login form
+   * included — on a hostname whose DNS the tenant controls: a session started
+   * there is a host-only cookie for THEIR name, and it follows the name
+   * wherever they point it next. It also served every other tenant's
+   * /status/<slug> under this tenant's domain. */
+  return domainRoutes(req, res, () => res.status(404).type('text/plain').send('not found'));
 });
 
 // ---- the dedicated status host (status.<domain>/<slug>) -----------------------
@@ -524,7 +550,7 @@ router.use(async (req, res, next) => {
 if (config.statusHost) {
   router.use('/:slug', async (req, res, next) => {
     if (!pages.onStatusHost(req)) return next();
-    const page = await pages.pageBySlug(req.params.slug);
+    const page = await pages.publicPageBySlug(req.params.slug);
     if (!page) return next();
     req.statusPage = page;
     return domainRoutes(req, res, next);
@@ -575,7 +601,7 @@ route({
   query: S.StatusQuery,
   responses: { 200: S.StatusResponse, 404: S.ErrorResponse },
 }, async ({ req }) => statusJson(req,
-  req.query.org ? await pages.pageBySlug(req.query.org) : await pages.resolvePage(req, null)));
+  req.query.org ? await pages.publicPageBySlug(req.query.org) : await pages.resolvePage(req, null)));
 
 route({
   method: 'post', path: '/api/status/report',
@@ -586,7 +612,7 @@ route({
   query: S.StatusQuery, body: S.ReportBody,
   responses: { 200: S.OkResponse, 404: S.ErrorResponse },
 }, async ({ req, res }) => handleReport(req, res,
-  req.query.org ? await pages.pageBySlug(req.query.org) : await pages.resolvePage(req, null), null));
+  req.query.org ? await pages.publicPageBySlug(req.query.org) : await pages.resolvePage(req, null), null));
 
 route({
   method: 'post', path: '/api/status/subscribe',
@@ -596,9 +622,21 @@ route({
   query: S.StatusQuery, body: S.SubscribeBody,
   responses: { 200: S.OkResponse, 404: S.ErrorResponse },
 }, async ({ req, res }) => handleSubscribe(req, res,
-  req.query.org ? await pages.pageBySlug(req.query.org) : await pages.resolvePage(req, null), null));
+  req.query.org ? await pages.publicPageBySlug(req.query.org) : await pages.resolvePage(req, null), null));
 
-router.get('/status/confirm', handleConfirm);
+router.get('/status/confirm', handleConfirmForm);
+// Registered rather than raw so it is in /openapi.json and the ratchet counts it.
+// It answers through `res` (an HTML page), i.e. the registrar's escape hatch.
+route({
+  method: 'post', path: '/status/confirm',
+  summary: 'Confirm a status-page subscription',
+  description: 'The button on the page the mailed link opens. A GET of that link confirms nothing — mail '
+    + 'scanners fetch every link — so this POST is the only thing that does. The token comes in the urlencoded '
+    + 'form body; every outcome is an HTML page.',
+  tags: ['Status page'], auth: 'none',
+  contentType: 'text/html',
+  responses: { 200: S.HtmlPage },
+}, async ({ req, res }) => { await handleConfirm(req, res); return undefined; });
 router.get('/status/unsubscribe', handleUnsubscribeForm);
 router.post('/status/unsubscribe', handleUnsubscribe);
 
@@ -619,7 +657,7 @@ route({
   tags: ['Status page'], auth: 'none',
   params: S.SlugParam,
   responses: { 200: S.StatusResponse, 404: S.ErrorResponse },
-}, async ({ req }) => statusJson(req, await pages.pageBySlug(req.params.slug)));
+}, async ({ req }) => statusJson(req, await pages.publicPageBySlug(req.params.slug)));
 router.get('/status/feed.xml', async (req, res) => statusFeed(req, res, await pages.resolvePage(req, null)));
 router.get('/status/logo', async (req, res) => sendAsset(req, res, await pages.resolvePage(req, null), 'logo'));
 router.get('/status/favicon', async (req, res) => sendAsset(req, res, await pages.resolvePage(req, null), 'favicon'));
@@ -627,16 +665,16 @@ router.post('/status/report', async (req, res) => handleReport(req, res, await p
 router.post('/status/subscribe', async (req, res) => handleSubscribe(req, res, await pages.resolvePage(req, null), '/status'));
 
 const slugPath = (req) => `/status/${encodeURIComponent(req.params.slug)}`;
-router.get('/status/:slug/feed.xml', async (req, res) => statusFeed(req, res, await pages.pageBySlug(req.params.slug)));
-router.get('/status/:slug/logo', async (req, res) => sendAsset(req, res, await pages.pageBySlug(req.params.slug), 'logo'));
-router.get('/status/:slug/favicon', async (req, res) => sendAsset(req, res, await pages.pageBySlug(req.params.slug), 'favicon'));
+router.get('/status/:slug/feed.xml', async (req, res) => statusFeed(req, res, await pages.publicPageBySlug(req.params.slug)));
+router.get('/status/:slug/logo', async (req, res) => sendAsset(req, res, await pages.publicPageBySlug(req.params.slug), 'logo'));
+router.get('/status/:slug/favicon', async (req, res) => sendAsset(req, res, await pages.publicPageBySlug(req.params.slug), 'favicon'));
 router.post('/status/:slug/report', async (req, res) =>
-  handleReport(req, res, await pages.pageBySlug(req.params.slug), slugPath(req)));
+  handleReport(req, res, await pages.publicPageBySlug(req.params.slug), slugPath(req)));
 router.post('/status/:slug/subscribe', async (req, res) =>
-  handleSubscribe(req, res, await pages.pageBySlug(req.params.slug), slugPath(req)));
+  handleSubscribe(req, res, await pages.publicPageBySlug(req.params.slug), slugPath(req)));
 
 router.get('/status', async (req, res) => renderStatus(req, res, await pages.resolvePage(req, null)));
-router.get('/status/:slug', async (req, res) => renderStatus(req, res, await pages.pageBySlug(req.params.slug)));
+router.get('/status/:slug', async (req, res) => renderStatus(req, res, await pages.publicPageBySlug(req.params.slug)));
 
 module.exports = router;
 module.exports.statusData = statusData;

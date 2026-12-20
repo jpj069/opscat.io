@@ -102,8 +102,13 @@ const SubscribeBody = z.object({
   website: handled({ type: 'string', description: 'Honeypot, same posture as the report form.' }),
 });
 
+// The confirm POST is a FORM post answered with a page, not an API call: the
+// body is urlencoded and the answer is HTML in every outcome (confirmed, or a
+// link that is invalid or spent — said on the page, not by a status code).
+const HtmlPage = z.string().describe('An HTML page.');
+
 module.exports = {
   ErrorResponse, OkResponse, SlugParam, StatusQuery,
   ComponentSchema, PublicIncidentSchema, StatusResponse,
-  ReportBody, SubscribeBody,
+  ReportBody, SubscribeBody, HtmlPage,
 };

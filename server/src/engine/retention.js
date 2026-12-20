@@ -8,6 +8,7 @@ const plans = require('../plans');
 const { now } = require('../util');
 const pipeline = require('./pipeline');
 const { RANK, rankCaseSql } = require('../lib/status-scale');
+const oauth = require('../lib/oauth');
 
 // Worst-wins upsert for a *_days rollup table — the ordering comes from the
 // shared scale so it cannot drift from the rest of the app.
@@ -188,7 +189,16 @@ async function prune() {
   // into nothing. Expired ack tokens go the moment they are useless.
   await q.prepare('DELETE FROM alerts WHERE ended_at IS NOT NULL AND ended_at < ?').run(t - 180 * 86400000);
   await q.prepare('DELETE FROM alert_tokens WHERE expires_at < ?').run(t - 86400000);
+  // MCP OAuth. `purgeExpired` existed and nothing called it, so every token
+  // and code ever issued stayed in the table. Rotated refresh tokens stay until
+  // their own expiry on purpose — they are how a replay is recognised as reuse.
+  // Then the registered clients nobody uses (open DCR only ever grew the table).
+  await oauth.purgeExpired(t);
+  await oauth.sweepClients(t);
   await q.prepare('DELETE FROM ingest_stats WHERE bucket < ?').run(t - 400 * 86400000);
+  // Daily allowances (lib/day-budget.js): only TODAY's row is ever read; a week
+  // is kept so a support question about yesterday can still be answered.
+  await q.prepare('DELETE FROM day_budgets WHERE day < ?').run(t - 7 * 86400000);
 }
 
 function start() {

@@ -11,6 +11,9 @@
  *   OPSCAT_AGENT_TOKEN  agent token (Bearer)                  (--token)
  *   OPSCAT_PROBE_KEY    synthetics probe key (Bearer)         (--probe-key)
  *   OPSCAT_PROBE_CONCURRENCY  checks in flight at once, default 16 (--concurrency)
+ *   OPSCAT_PROBE_PUBLIC_ONLY  1 = refuse private/loopback/link-local targets. Set
+ *                       by OpsCat's cloud-init on MANAGED nodes only; the server
+ *                       also says so on every work list (see publicOnly below).
  *
  * Flags:
  *   --logs              ship journald logs to /v1/agents/logs
@@ -30,10 +33,12 @@ const os = require('os');
 const fs = require('fs');
 const net = require('net');
 const dns = require('dns');
+const http = require('http');
+const https = require('https');
 const { execFile, spawn } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 const HTTP_TIMEOUT_MS = 10000;
 const LOG_QUEUE_CAP = 2000;
 const LOG_BATCH = 100;
@@ -740,6 +745,152 @@ function startLogShipping() {
   spawnJournal();
 }
 
+// --- managed sensors probe the public internet only --------------------------
+/* A MANAGED node is ours: it runs in OpsCat's cloud account and serves every
+ * organisation that booked its location. Pointed at 169.254.169.254, the VPC's
+ * 10/8, or its own loopback, a tenant's check is a request-forgery primitive
+ * into our infrastructure — and the result row it reports back (status,
+ * latency, DNS answers) is the channel the answer leaves through. The server
+ * has refused private targets for its OWN prober for a long time; the remote
+ * agent had no such rule, so the same check that the server would refuse ran
+ * here unchallenged.
+ *
+ * A tenant's own sensor (self-hosted, or bring-your-own-cloud) is the
+ * opposite case: probing the switch behind its own firewall is what it is
+ * installed for. So the rule is OFF by default and switched on by two things,
+ * both of which the SERVER controls rather than the box:
+ *
+ *   1. OPSCAT_PROBE_PUBLIC_ONLY=1, written into /etc/opscat-agent.env by the
+ *      cloud-init the server renders for a managed node, and
+ *   2. `X-OpsCat-Probe-Scope: public-only` on the work-list response, which the
+ *      server sends for every managed location. That is what reaches nodes that
+ *      were provisioned before (1) existed, once they run this binary.
+ *
+ * Either one turns it on, and once on it stays on for the life of the process:
+ * a later response that lacks the header (a proxy that drops it, an older
+ * server during a rollback) must not quietly reopen the door.
+ *
+ * The decision is made on NUMBERS, never on the spelling, and is a copy of
+ * server/src/lib/ssrf.js — this file is downloaded on its own and cannot
+ * require the server's module. e2e-sensors compares the two over a table of
+ * addresses so the copies cannot drift apart unnoticed. */
+let publicOnly = process.env.OPSCAT_PROBE_PUBLIC_ONLY === '1';
+const PUBLIC_ONLY_SCOPE = 'public-only';
+const PRIVATE_REFUSED = 'target resolves to a private address — not allowed on a managed sensor';
+const RESOLVER_REFUSED = 'the resolver is a private address — not allowed on a managed sensor';
+
+const V4_NOT_PUBLIC = [
+  ['0.0.0.0', 8],        // "this network" — 0.0.0.0 connects to localhost on Linux
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],    // carrier-grade NAT; also where some clouds put internal services
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],   // link-local, incl. the metadata service and the AWS resolver
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.88.99.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],    // benchmarking — routed inside more than one provider's network
+  ['224.0.0.0', 4],      // multicast
+  ['240.0.0.0', 4],      // reserved, incl. broadcast
+].map(([base, bits]) => ({ base: v4ToInt(base), mask: bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0 }));
+
+function v4ToInt(ip) {
+  const p = ip.split('.').map(Number);
+  return (((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3]) >>> 0;
+}
+const v4NotPublic = (n) => V4_NOT_PUBLIC.some((b) => ((n & b.mask) >>> 0) === b.base);
+
+// An IPv6 address as its eight 16-bit groups, or null. Any spelling.
+function v6Groups(ip) {
+  let s = ip.toLowerCase();
+  const zone = s.indexOf('%');
+  if (zone >= 0) s = s.slice(0, zone);
+  const tailAt = s.lastIndexOf(':') + 1;  // ::ffff:127.0.0.1 — a dotted tail is two groups
+  if (s.slice(tailAt).includes('.')) {
+    if (!net.isIPv4(s.slice(tailAt))) return null;
+    const n = v4ToInt(s.slice(tailAt));
+    s = s.slice(0, tailAt) + (n >>> 16).toString(16) + ':' + (n & 0xffff).toString(16);
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  if (fill < 0) return null;
+  const groups = head.concat(new Array(fill).fill('0'), tail).map((g) => parseInt(g, 16));
+  return groups.length === 8 && groups.every((g) => g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+function v6NotPublic(g) {
+  const v4At = (i) => ((g[i] << 16) >>> 0) + g[i + 1];
+  const zeroTo = (n) => g.slice(0, n).every((x) => x === 0);
+  // An IPv4 address in an IPv6 costume is judged as the IPv4 address it is.
+  if (zeroTo(5) && g[5] === 0xffff) return v4NotPublic(v4At(6));        // ::ffff:a.b.c.d
+  if (zeroTo(6)) return true;                                           // ::, ::1, ::a.b.c.d
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
+    return v4NotPublic(v4At(6));                                        // NAT64
+  }
+  if (g[0] === 0x2002) return v4NotPublic(v4At(1));                     // 6to4
+  if ((g[0] & 0xe000) !== 0x2000) return true;                          // outside 2000::/3
+  if (g[0] === 0x2001 && g[1] < 0x200) return true;                     // 2001::/23, incl. Teredo
+  return false;
+}
+
+// True for anything that is not a public unicast address — and for anything
+// that is not an address at all: a guard that approves what it could not parse
+// has approved it.
+function isPrivateAddress(ip) {
+  if (typeof ip !== 'string') return true;
+  if (net.isIPv4(ip)) return v4NotPublic(v4ToInt(ip));
+  if (net.isIPv6(ip)) {
+    const groups = v6Groups(ip);
+    return !groups || v6NotPublic(groups);
+  }
+  return true;
+}
+
+const privateRefusal = () => Object.assign(new Error(PRIVATE_REFUSED), { code: 'EPRIVATE' });
+const refused = (msg) => ({ ok: false, meta: { error: msg || PRIVATE_REFUSED } });
+const bareHost = (h) => String(h).replace(/^\[|\]$/g, '');
+// Node does not call `lookup` for a literal address, so a literal is judged here.
+const privateLiteral = (h) => net.isIP(bareHost(h)) !== 0 && isPrivateAddress(bareHost(h));
+
+/* A `lookup` for http.request / net.connect that refuses a private answer. The
+ * socket connects to the address THIS function hands back, so the check runs on
+ * the very answer the connection is made from — there is no second DNS question
+ * for a rebinding resolver to answer differently. */
+function guardedLookup(hostname, options, callback) {
+  const cb = typeof options === 'function' ? options : callback;
+  const opts = typeof options === 'object' && options ? options : {};
+  dns.lookup(hostname, Object.assign({}, opts, { all: true }), (err, list) => {
+    if (err) return cb(err);
+    if (!list.length) return cb(Object.assign(new Error('getaddrinfo ENOTFOUND ' + hostname), { code: 'ENOTFOUND' }));
+    if (list.some((a) => isPrivateAddress(a.address))) return cb(privateRefusal());
+    if (opts.all) return cb(null, list);
+    return cb(null, list[0].address, list[0].family);
+  });
+}
+
+/* The one address a probe PROGRAM (ping, traceroute) is handed: the name is
+ * resolved once, every answer must be public, and the ADDRESS goes on the
+ * command line — `ping name` would resolve it again in a program that checks
+ * nothing. EVERY answer, not the first: a name with one public and one loopback
+ * record passes a first-answer check and then reaches whichever is tried. */
+async function resolvePublic(host) {
+  const h = bareHost(host);
+  if (net.isIP(h)) {
+    if (isPrivateAddress(h)) throw privateRefusal();
+    return h;
+  }
+  const list = await dns.promises.lookup(h, { all: true });
+  if (!list.length) throw new Error('target does not resolve');
+  if (list.some((a) => isPrivateAddress(a.address))) throw privateRefusal();
+  return list[0].address;
+}
+
+// The options a socket to a user-named host is opened with.
+const connectOpts = () => (publicOnly ? { lookup: guardedLookup } : {});
+
 // --- synthetic probes ------------------------------------------------------
 const probeState = new Map(); // checkId -> last run (ms)
 let probeTimer = null;
@@ -808,6 +959,13 @@ async function probeCycle() {
         const r = await httpJson('GET', '/v1/synthetics/checks', cfg.probeKey, null,
           { 'X-OpsCat-Agent-Version': VERSION });
         if (!r.ok) { logErr('probe-fetch', 'HTTP ' + r.status); return; }
+        // Read BEFORE the list is used: the checks in this very response must
+        // already run under the rule the response carries. Sticky by design.
+        const scope = r.headers && r.headers.get('x-opscat-probe-scope');
+        if (scope === PUBLIC_ONLY_SCOPE && !publicOnly) {
+          publicOnly = true;
+          logInfo('the server marks this sensor as managed: private targets are refused from now on');
+        }
         probeChecks = Array.isArray(r.data) ? r.data : [];
         probeListAt = Date.now();
         // Fire and forget: an update replaces this process, and a failed one must
@@ -884,30 +1042,67 @@ function runCheck(c) {
   }
 }
 
-async function checkHttp(target, timeoutMs, userAgent) {
-  const ctrl = new AbortController();
-  const to = setTimeout(() => ctrl.abort(), timeoutMs);
-  const start = process.hrtime.bigint();
-  try {
-    /* `redirect: 'manual'` and the server-supplied User-Agent, so a sensor and
-     * the cloud probe measure the SAME thing. This used to follow redirects and
-     * send Node's default `node`, which meant a check could pass from one
-     * location and fail from another for reasons that had nothing to do with
-     * the target being up. A 3xx counts as reachable — that is the health
-     * signal — and is not followed. */
-    const res = await fetch(target, {
-      method: 'GET', redirect: 'manual', signal: ctrl.signal,
-      headers: { 'User-Agent': userAgent || 'OpsCat-Synthetics/1.0' },
-    });
-    const latencyMs = Number(process.hrtime.bigint() - start) / 1e6;
-    // drain body so the socket can be reused/closed
-    try { await res.arrayBuffer(); } catch (e) { /* ignore */ }
-    return { ok: res.status < 400, latencyMs: round2(latencyMs), meta: { status: res.status } };
-  } catch (e) {
-    return { ok: false, meta: { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e).slice(0, 200) } };
-  } finally {
-    clearTimeout(to);
+// The server stores http targets with a scheme (util.httpTarget); a row older
+// than that rule may not have one, and `https://` is what the server would add.
+function httpUrl(target) {
+  const s = String(target == null ? '' : target).trim();
+  try { return new URL(/^https?:\/\//i.test(s) ? s : 'https://' + s); } catch (e) { return null; }
+}
+
+// How much of a response is read before the socket is dropped.
+const HTTP_DRAIN_BYTES = 8 * 1024 * 1024;
+
+/* `node:http`, not `fetch`: fetch has no way to say which ADDRESS it connects
+ * to, and on a managed sensor the address is the whole question (see
+ * guardedLookup). One implementation for both kinds of sensor, so a tenant's
+ * check and a managed one measure the same thing.
+ *
+ * Redirects are NOT followed, and the server-supplied User-Agent is sent, so a
+ * sensor and the cloud probe measure the SAME thing. This used to follow
+ * redirects and send Node's default `node`, which meant a check could pass from
+ * one location and fail from another for reasons that had nothing to do with
+ * the target being up. A 3xx counts as reachable — that is the health signal —
+ * and not following it is also why a public URL that 302s to the metadata
+ * service never gets a second hop to be refused at. */
+function checkHttp(target, timeoutMs, userAgent) {
+  const url = httpUrl(target);
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+    return Promise.resolve({ ok: false, meta: { error: 'invalid url' } });
   }
+  if (publicOnly && privateLiteral(url.hostname)) return Promise.resolve(refused());
+  const start = process.hrtime.bigint();
+  return new Promise((resolve) => {
+    let done = false;
+    let req = null;
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (req) req.destroy(); } catch (e) { /* ignore */ }
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish({ ok: false, meta: { error: 'timeout' } }), timeoutMs);
+    try {
+      req = (url.protocol === 'http:' ? http : https).request(url, Object.assign({
+        method: 'GET', agent: false,
+        headers: { 'User-Agent': userAgent || 'OpsCat-Synthetics/1.0', Accept: '*/*' },
+      }, connectOpts()), (res) => {
+        const latencyMs = round2(Number(process.hrtime.bigint() - start) / 1e6);
+        const answer = () => finish({ ok: res.statusCode < 400, latencyMs, meta: { status: res.statusCode } });
+        // drain the body (bounded) so the socket closes cleanly
+        let seen = 0;
+        res.on('data', (chunk) => { seen += chunk.length; if (seen >= HTTP_DRAIN_BYTES) answer(); });
+        res.on('end', answer);
+        res.on('error', answer);
+        res.on('aborted', answer);
+      });
+    } catch (e) {
+      finish({ ok: false, meta: { error: String((e && e.message) || e).slice(0, 200) } });
+      return;
+    }
+    req.on('error', (e) => finish({ ok: false, meta: { error: String((e && e.message) || e).slice(0, 200) } }));
+    req.end();
+  });
 }
 
 // Guard execFile args: reject a leading '-' (would be read as a flag) and any
@@ -917,11 +1112,23 @@ function isSafeHost(h) {
     /^[a-zA-Z0-9._:\[\]-]+$/.test(h) && !h.startsWith('-');
 }
 
-function checkIcmp(host, timeoutMs) {
-  if (!isSafeHost(host)) return Promise.resolve({ ok: false, meta: { error: 'invalid target' } });
+/* What a probe program is pointed at: on a managed sensor the checked ADDRESS
+ * (resolvePublic), anywhere else the target as typed, exactly as before. Either
+ * way a refusal is a failed result that says why, never a skip. */
+async function probeTarget(host) {
+  if (!publicOnly) return { address: String(host) };
+  try { return { address: await resolvePublic(host) }; } catch (e) {
+    return { error: e && e.code === 'EPRIVATE' ? PRIVATE_REFUSED : String((e && (e.code || e.message)) || e).slice(0, 200) };
+  }
+}
+
+async function checkIcmp(host, timeoutMs) {
+  if (!isSafeHost(host)) return { ok: false, meta: { error: 'invalid target' } };
+  const t = await probeTarget(host);
+  if (t.error) return { ok: false, meta: { error: t.error } };
   return new Promise((resolve) => {
     const wsec = Math.max(1, Math.ceil(timeoutMs / 1000));
-    execFile('ping', ['-n', '-q', '-c', '5', '-i', '0.2', '-W', String(wsec), String(host)],
+    execFile('ping', ['-n', '-q', '-c', '5', '-i', '0.2', '-W', String(wsec), t.address],
       { timeout: timeoutMs + 8000 }, (err, stdout, stderr) => {
         const out = (stdout || '') + (stderr || '');
         const lossM = out.match(/([\d.]+)%\s*packet loss/i);
@@ -945,11 +1152,25 @@ async function checkDns(target, timeoutMs) {
   const m = name.match(/^(\S+)\s*@\s*(\S+)$/);
   if (m) { name = m[1]; server = m[2]; }
   const resolver = new dns.promises.Resolver({ timeout: timeoutMs, tries: 1 });
-  if (server) { try { resolver.setServers([server]); } catch (e) { return { ok: false, meta: { error: 'bad dns server: ' + server } }; } }
+  if (server) {
+    // setServers takes "ip", "ip:port" and "[v6]:port"; the address is judged in
+    // all three. A query to the VPC resolver or 169.254.169.253 by name is how a
+    // tenant would map our network from inside it.
+    const bare = server.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, '$1');
+    if (publicOnly && privateLiteral(bare)) return refused(RESOLVER_REFUSED);
+    try { resolver.setServers([server]); } catch (e) { return { ok: false, meta: { error: 'bad dns server: ' + server } }; }
+  }
   const start = process.hrtime.bigint();
   try {
     const addrs = await withTimeout(resolver.resolve4(name), timeoutMs, 'dns');
     const latencyMs = Number(process.hrtime.bigint() - start) / 1e6;
+    // The box's OWN resolver answering with a private address is our network
+    // describing itself (an instance's internal name, a VPC service) — not
+    // something to hand a tenant. A public resolver the tenant named knows
+    // nothing of ours, so its answers stand, as they do on the server's prober.
+    if (publicOnly && !server && Array.isArray(addrs) && addrs.some((a) => isPrivateAddress(a))) {
+      return refused();
+    }
     const ok = Array.isArray(addrs) && addrs.length > 0;
     return { ok, latencyMs: round2(latencyMs), meta: { addresses: (addrs || []).slice(0, 10) } };
   } catch (e) {
@@ -963,9 +1184,11 @@ function checkTcp(target, timeoutMs) {
     if (!m) { resolve({ ok: false, meta: { error: 'invalid tcp target (expected host:port)' } }); return; }
     const host = m[1] || m[2];
     const port = Number(m[3]);
+    if (publicOnly && privateLiteral(host)) { resolve(refused()); return; }
     const start = process.hrtime.bigint();
     let done = false;
-    const sock = net.connect({ host, port });
+    // `lookup` is the resolution the socket itself uses — checked in place.
+    const sock = net.connect(Object.assign({ host, port }, connectOpts()));
     const finish = (ok, meta) => {
       if (done) return;
       done = true;
@@ -981,10 +1204,12 @@ function checkTcp(target, timeoutMs) {
   });
 }
 
-function checkTraceroute(host, timeoutMs) {
-  if (!isSafeHost(host)) return Promise.resolve({ ok: false, meta: { error: 'invalid target' } });
+async function checkTraceroute(host, timeoutMs) {
+  if (!isSafeHost(host)) return { ok: false, meta: { error: 'invalid target' } };
+  const t = await probeTarget(host);
+  if (t.error) return { ok: false, meta: { error: t.error } };
   return new Promise((resolve) => {
-    execFile('traceroute', ['-n', '-q', '1', '-w', '1', '-m', '20', String(host)],
+    execFile('traceroute', ['-n', '-q', '1', '-w', '1', '-m', '20', t.address],
       { timeout: Math.max(timeoutMs, 25000) }, (err, stdout) => {
         if (err && err.code === 'ENOENT') { resolve(null); return; } // skip silently if missing
         const out = stdout || '';
@@ -1075,7 +1300,8 @@ async function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 
   logInfo('starting agent v' + VERSION + ' → ' + cfg.url + (probeOnly ? ' (probe-only sensor)' :
-    ' (interval=' + cfg.interval + 's, logs=' + cfg.logs + ', probe=' + cfg.probe + ')'));
+    ' (interval=' + cfg.interval + 's, logs=' + cfg.logs + ', probe=' + cfg.probe + ')')
+    + (cfg.probe && publicOnly ? ' — public targets only' : ''));
 
   // heartbeat + metrics only when running as a host agent (needs the token)
   if (cfg.token) {
@@ -1089,4 +1315,10 @@ async function main() {
   if (probeTimer) timers.push(probeTimer);
 }
 
-main().catch((e) => { logErr('main', (e && e.message) || String(e)); process.exit(1); });
+if (require.main === module) {
+  main().catch((e) => { logErr('main', (e && e.message) || String(e)); process.exit(1); });
+} else {
+  // Required, not run: only the address rule is exported, so e2e-sensors can
+  // hold this copy against server/src/lib/ssrf.js. Nothing starts.
+  module.exports = { isPrivateAddress };
+}

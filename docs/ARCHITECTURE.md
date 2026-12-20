@@ -637,7 +637,7 @@ Page admin screen.
 - CSRF: state-changing `/api` routes require `X-OpsCat-CSRF` header (double-submit token issued at login).
 - RBAC: `admin > cto > lead > analyst` — enforced per route.
 - API keys / probe keys / agent tokens stored hashed; scopes enforced (`ingest`, `probe`, `agent`).
-- Rate limits (in-memory token buckets): auth 10/min/IP, ingest 600 req/min/key, API 300/min/session.
+- Rate limits (in-memory token buckets): auth 10/min/IP, ingest 600 req/min/key, API 300/min/session — plus the per-organization allowances in § What a tenant can make the server do.
 - App container publishes **no host port**; only Caddy is reachable from outside (fixes the previous `0.0.0.0:3000` exposure).
 - Security headers via Caddy + app (CSP for the UI, no-sniff, frame-deny, HSTS).
 - Secrets only via environment (`OPSCAT_SECRET`, `SMTP_PASS`); never logged, never committed.
@@ -656,7 +656,8 @@ Page admin screen.
   Cloud-edition feature**: the top-bar UI renders only in cloud and
   `POST /api/auth/switch-org` `403`s in community (which is single-org anyway).
   `GET /api/auth/orgs` (session context) stays in both. Cloud users can self-serve a new
-  org (`POST /api/orgs`) or attach an existing account to an org (admin users API).
+  org (`POST /api/orgs`) or invite an existing account into an org (admin users API —
+  the account's owner accepts by link; § What a tenant can make the server do).
   `users.org_id` stays the home/default org.
 - **First-run onboarding**: a freshly-created cloud org is seeded with
   `org_settings.onboarding_done = '0'`. On login the app renders a full-screen setup flow
@@ -690,6 +691,218 @@ Page admin screen.
   one explicitly via `?org=` / `X-OpsCat-Org` (no membership required — this is distinct
   from the membership-based switcher normal users get).
 - Public status pages are per-org: `/status` (default org) and `/status/:slug`.
+
+## Signup approval, and the line between an account and an organization
+
+`organizations.status` has three values: `active`, `suspended`, and — since migration
+043 — **`pending`**, an organization somebody asked for and no platform operator has
+decided on. `OPSCAT_SIGNUP_APPROVAL` (default on, cloud) makes every self-service
+signup start there, and every FURTHER organization a tenant creates (`POST /api/orgs`)
+— otherwise one approved organization would be a licence to mint the rest.
+
+**The design is one sentence: a stranger who signs up holds NOTHING until an operator
+says yes.** Not a session, not a password, not a token, not a mail. That is what makes
+`pending` safe without auditing every engine for it: ingest, agents, probes, heartbeats
+and the status page all authenticate with credentials an organization has to MINT, and
+minting needs a session, which a pending organization cannot have. The alternative —
+let the session exist and refuse inside each engine — is a list of forty places, and
+the forty-first is the bug.
+
+- **One predicate, fail-closed.** `orgUsable(org)` in `security.js` is
+  `status === 'active'`, not `!== 'suspended'`. Every guard that read the second form
+  was written when there were two states and would have served a third by default;
+  `requireSession`, both Bearer paths and the MCP org filter all ask the first.
+- **`awaitingApproval(userId)`** — every organization the account belongs to is
+  pending — is what the LOGIN paths ask, before a session is minted. It is async and
+  only ever read as a boolean, which is the one shape neither the type gate nor the
+  strict thenable can see: a lost `await` refuses every login on the instance, or (on
+  the magic-link path) silently stops mailing links to anyone. `e2e-signup` signs an
+  ordinary account in and requests an ordinary link for exactly that reason.
+- **Signup proves nothing, so it grants nothing.** The old form took a password and
+  answered with a session for an address nobody had verified — which also let anybody
+  park a password on somebody else's address and wait. The form has no password field
+  now; the way in is the activation link mailed on approval (`lib/invites.js`, kind
+  `approved`), which is the first proof that the address is theirs. That holds with
+  approval switched OFF as well.
+- **One answer for every address.** `POST /api/auth/signup` is `202` whether the
+  address is new, pending or already registered; the owner of an existing account is
+  told by mail. A `409` there is an oracle for "who has an OpsCat account".
+- **Approve and reject are verbs, not a PATCH.** Approving mails the owner, rejecting
+  deletes; `PATCH {status}` on a pending organization is a `409` so neither can happen
+  as a side effect of a field edit. Both gate on `WHERE status = 'pending'` in the
+  write itself, so two operators produce one decision.
+- **The queue is bounded** (`MAX_PENDING_SIGNUPS`, 25). Each pending signup is a row
+  and a mail to the operators; past the bound signup answers `503` until the queue is
+  worked off — loud and recoverable, where an unbounded queue is neither.
+
+**An account is not an organization's, and three bugs came from treating it as one.**
+`users` is one global row per e-mail address; `memberships` is what an organization
+owns. (1) Any org admin could attach an existing address and then deactivate, rename
+or password-reset the ACCOUNT everywhere — the platform operator's included;
+`PATCH /api/admin/users/:id` now touches account-level fields only for an account that
+is the organization's own. (2) `users.org_id` (the home org) cascades on delete, so
+deleting or rejecting an organization deleted every multi-org member whose home it
+happened to be; both paths re-home such members first (`rehomeMembers`). (3) A pending
+or suspended HOME org locked a member of a working organization out of everything,
+including the switch-org call that would have got them out; `requireSession` falls
+back to a usable membership.
+
+The operator's view is Platform › Organizations: pending rows sort first and offer
+exactly two actions, and a row opens the organization's detail panel (`?org=<uuid>`,
+which is where the notification mail links) — origin of the signup, usage against the
+plan, members, API keys by prefix, agents, checks, open sessions and the audit trail.
+
+## What a tenant can make the server do
+
+An approved organization on the free plan can type URLs, hostnames, regular
+expressions, mail recipients and member addresses into this product, and the server
+then acts on them — from inside our network, on one event loop, through our mail
+transport. A review in December 2026 went through each of those and this section is
+the result: one rule per kind of input, and the module that owns it. The reasoning
+for each is in the module's own comments; findings that were left open are in
+`docs/BACKLOG.md` § Open findings.
+
+**A regular expression gets a time budget** (`lib/deadline.js`, `engine/pipeline.js`).
+A classifier pattern is typed by a `lead` and runs on every ingested line. One
+batch's classification gets 250 ms; when it runs out, the rule it was in is probed
+alone for 25 ms on the line it was on, and a rule that cannot finish that is
+switched to draft and audited. The line is still stored — a slow rule costs its
+author their rule, not everybody their ingest.
+
+**An outbound connection goes to the address that was checked** (`lib/ssrf.js`).
+`assertPublicHost` resolving a name and `fetch` resolving it again are two lookups,
+and a DNS answer can differ between them. `request()` and `safeFetch()` connect
+through `guardedLookup`, so the address the socket opens to is the one that passed.
+The private-range list unwraps IPv4-mapped IPv6 and covers the reserved ranges it
+used to miss. Everything that dials a tenant's target uses it: alert webhooks, the
+automation webhook, synthetic checks of every type (`http`, `tcp`, `icmp`,
+`traceroute`, `dns`), the SNMP poller, vendor feeds, the AI and speech `baseUrl`,
+reputation lookups, the Web Push endpoint. `e2e-ssrf` is the harness.
+
+**A fetched document is bounded before it is parsed** (`engine/vendors.js`). Vendor
+feeds are read with a byte cap and a deadline, the RSS reader is linear in its
+input, and the conditional-request cache is keyed per feed type.
+
+**Mail leaves from the platform's address, inside a daily allowance**
+(`lib/org-mail.js`). On the cloud an organization chooses the sender's display name
+only — the address is ours, and a name that does not say so gets " via OpsCat"
+appended. `mailsPerDay` (100 / 1,000 / 5,000 / 25,000 recipients by plan) covers
+alert mail and the status page's confirm and notification mail; a batch that does
+not fit is refused whole, and the first refusal of a day is audited. The community
+edition has neither rule.
+
+**Every door into ingest asks the same two questions** (`lib/org-state.js`,
+`plans.js`). Is the organization usable — API keys, agent tokens, probe keys,
+heartbeats, the syslog paths and the public status page all stop for a suspended or
+pending one — and is there allowance left: `ingestEventsPerDay` (5,000 / 50,000 /
+500,000 / unlimited) for events pushed straight at the event endpoints, the webhook
+and the Sentry receiver, which the log-line cap never counted.
+
+**A daily allowance is decided in memory and remembered in the database**
+(`lib/day-budget.js`, `day_budgets`). The mail, event and platform-speech allowances
+are checked on hot paths, so `take` never waits for a query. What memory alone could
+not do is survive a deploy — every restart forgave the day so far. The counts are
+written behind: every minute and on SIGTERM each key's DELTA is added to its row
+(`n = n + delta`, never the absolute value, so two processes add up instead of
+overwriting each other) and the row's total comes back as this process's count; at
+boot, before the app listens, today's rows are read back. A failed write keeps its
+delta for the next flush. A hard crash loses at most the last minute. The first
+refusal of a day is audited once, and that mark is persisted too.
+
+**An identity provider's word is only as good as what it verified**
+(`routes/oauth.js`). The OAuth `state` is bound to the browser that started the flow
+by a cookie. For Microsoft, an `email` claim is trusted only with `xms_edov`; a
+personal account is trusted because Microsoft verified it; a work account otherwise
+matches on its sign-in name, which a directory can only issue under a domain it has
+proven. An unverified mail attribute alone signs nobody in.
+
+**An account is asked before it joins an organization** (`lib/invites.js`,
+`routes/auth.js`). `users` is one row per address across all organizations. Adding
+a known address used to attach the account on the spot; where mail works it now
+mails a single-use `join` link (`login_tokens.purpose = 'join'`, with `org_id` and
+`role`, migration 044) and the membership is created when the owner opens it. The
+inviting organization sees an "invited" row carrying the address and the offered
+role — nothing the account holds — and can withdraw it. An organization that is
+gone, suspended, pending or out of seats refuses before the link is spent. Without
+a mail transport, and on a self-hosted instance whose mail is down, attaching stays
+direct. The same rule for every place a user id is taken from a request: an
+incident assignee, the promote route and the `assign_case` automation accept members
+of the acting organization only.
+
+**Personal on-call settings belong to a signed-in person.** `/api/oncall/me/*`
+refuses API keys; a verification code comes from `crypto.randomInt`, is sent at
+most once a minute and claimed atomically; verifying a number needs the plan that
+includes the channel. An acknowledgement link dies with its owner's membership in
+the alert's organization. **A number is verified for an organization, not for an
+account** (`contact_method_verifications`, migration 046, `lib/contacts.js`): the
+same number has to be verified again in each organization it should ring for, a code
+sent through one organization cannot be confirmed in another, and an alert in an
+organization that has not verified it reaches no provider. An organization on the
+`webhook` telephony provider receives the code itself, so a verification that
+counted everywhere let it "verify" a number its member does not hold and make it
+ring for every other organization that person works in.
+
+**A public link proves itself before anything is looked up or changed**
+(`routes/status.js`, `lib/subscribers.js`). Confirming a subscription is a POST from
+a page with a button — a GET by a mail scanner confirms nothing. The unsubscribe
+form looks a page up only for a row id that carries its MAC. A custom domain an
+organization has claimed but not verified can be taken by the organization that
+proves it by DNS (`contestToken`), and cannot be squatted in the meantime.
+
+**Lookups we make on a tenant's behalf have an allowance.** Reputation checks:
+ten a minute per organization across "run now", discovery and schedule resets, ten
+MX names per domain, no PTR query for a private address. "Run all checks" four a
+minute. Provider tests (AI, speech) six a minute. The Bridge: twenty breakouts per
+room, a per-organization transcription rate, and 20,000 chunks a day on the
+platform's speech key before an organization has to bring its own.
+
+**MCP sessions re-ask on every call** (`mcp/http-session.js`, `mcp/`). A tool call
+checks the grant's scope at call time and resources check that the organization is
+still covered; an account holds at most 20 sessions and the server 2,000, evicting
+the least recently used. Redirect URIs for dynamically registered clients may not
+use a browser-executable scheme. **A refresh token is used once** (`lib/oauth.js`
+§ `rotateRefresh`, migration 047): a consumed one stays as a tombstone, and presenting
+it again revokes the whole grant and audits `mcp.refresh_reuse` — except within 60 s
+of the rotation while the successor pair is unused, which is the phone that lost the
+response. Registered clients that were never authorized within 7 days, or have had no
+token for 90, are swept hourly; expired tokens and codes are purged.
+
+**An upstream's error text stays upstream** (`lib/provider-error.js`). A provider that
+refuses a request answers with a body we did not write — Twilio quotes the number,
+Vonage names the key, an organization's own AI endpoint returns an HTML page. What
+reaches the person who asked is a fixed phrase for the status plus the provider's
+machine code when it looks like one (strict characters, no segment mixing letters and
+digits, so a key fragment is not a code). The platform's own providers give a tenant
+no code at all; the server log carries status and code, never the body.
+
+**A managed Sensor Agent probes the public internet only** (`engine/synthetics.js`,
+`routes/ingest.js`, `agent/opscat-agent.js` ≥ 0.8.0). A managed node sits in OUR cloud
+account, so a check pinned to it would otherwise reach whatever that network can.
+The route refuses the pin (400), the work list withholds a private literal and says
+so once per interval, a result for one from a managed node is dropped, and the agent
+itself — told by cloud-init and by the `X-OpsCat-Probe-Scope: public-only` header —
+checks every answer of one lookup and connects to the address it checked. Every way
+of creating a check writes explicit location rows through `runnableLocationIds`; no
+rows means "anywhere".
+
+**Closing a room reaches the media server** (`lib/livekit-rooms.js`). Closing a
+Bridge, suspending or deleting an organization deletes the LiveKit room; removing or
+deactivating a member removes them from every room they are in. A breakout close sends
+nothing — a breakout is a group inside the one LiveKit room. Because self-hosted
+LiveKit does not revoke a token on removal, the `participant_joined` webhook also
+removes an arrival without an active membership.
+
+**The syslog paths** (`routes/syslog.js`, `collector/`). A released tunnel address
+rests for thirty minutes (in the `tunnel_released_ips` table, written by a trigger
+on `syslog_endpoints`, so an organization delete that cascades its endpoints away
+rests them too) so a packet in flight cannot be attributed to the next organization;
+`peer_pubkey` is unique (migration 045); the gateway resolves a packet's endpoint
+when it ARRIVES and sends `endpointId`, which the server refuses if that endpoint no
+longer holds the address; the tunnel container drops forwarded traffic and accepts
+only syslog and ping on its interface (nftables); a wrong gateway key is rate-limited
+per address. The collector
+puts a batch back when the request failed on the network, and a gateway at its
+stream cap evicts only streams whose token was never accepted.
 
 ## Boot sequence
 
@@ -1158,7 +1371,7 @@ because they answer three different questions:
 |---|---|---|
 | which page | `/app/<page>` | `setNav` (`state.tsx`) |
 | which tab of that page | `/app/<page>/<tab>` | `useTab` (`state.tsx`) |
-| which **overlay** is open on top | `?event=<id>`, `?node=<id>`, `?incident=<id>`, `?check=<id>`, `?vendor=<id>`, `?asset=<id>`, `?schedule=<id>`, `?alert=<id>`, `?page=<id>` | `setSelectedEvent` / `useOverlayParam` (`state.tsx`) |
+| which **overlay** is open on top | `?event=<id>`, `?node=<id>`, `?incident=<id>`, `?check=<id>`, `?vendor=<id>`, `?asset=<id>`, `?schedule=<id>`, `?alert=<id>`, `?page=<id>`, `?org=<uuid>` | `setSelectedEvent` / `useOverlayParam` / `useOverlayUuid` (`state.tsx`) |
 | which **filter/window** a page shows | `?q=…&from=…&to=…`, `?sev=`, `?status=`, `?who=`, `?alerts=` | `useQueryState` (`state.tsx`) |
 
 The filter row is the newest of the four and follows the same argument: "the four
@@ -1205,7 +1418,10 @@ The history shape is the part that is easy to get wrong, so it is fixed in one p
   and the loader clears both the panel and the stale parameter.
 
 The shape itself lives in **one function**, `writeOverlayParam`. An overlay opened from
-a single page uses the `useOverlayParam(key)` hook (the fleet detail: `?node=4`); the
+a single page uses the `useOverlayParam(key)` hook (the fleet detail: `?node=4`) or,
+for the two tables whose ids are uuids, `useOverlayUuid(key)` (the platform console's
+organization panel: `?org=<uuid>` — only the READ differs, the history shape is the same
+`writeOverlayParam`); the
 event slide-over keeps its place on the app context because three different screens
 open it, but it writes its URL through the same function. Adding a second
 implementation of "push on open, replace on switch, back on close" is how the two drift.

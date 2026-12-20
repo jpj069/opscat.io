@@ -31,8 +31,11 @@ CREATE TABLE IF NOT EXISTS organizations (
   name          TEXT NOT NULL,
   slug          TEXT NOT NULL UNIQUE,
   plan          TEXT NOT NULL DEFAULT 'free',   -- free|pro|business|enterprise
-  status        TEXT NOT NULL DEFAULT 'active'  -- active|suspended
-                CHECK (status IN ('active','suspended')),
+  -- pending = a self-service signup nobody has approved yet (migration 043).
+  -- Nobody can sign in to a pending organization; a platform super-admin
+  -- approves it (-> active) or rejects it (the row is deleted).
+  status        TEXT NOT NULL DEFAULT 'active'  -- active|suspended|pending
+                CHECK (status IN ('active','suspended','pending')),
   stripe_customer_id     TEXT,
   stripe_subscription_id TEXT,
   subscription_status    TEXT,                  -- trialing|active|past_due|canceled...
@@ -105,7 +108,14 @@ CREATE TABLE IF NOT EXISTS login_tokens (
   --            address that has not proven ownership yet. Same table because the
   --            security property is identical (single use, hashed, expiring); the
   --            purpose keeps the two TTLs and the two cleanup rules apart.
-  purpose       TEXT NOT NULL DEFAULT 'login'
+  -- 'join'   = an invitation into `org_id` as `role`, 7 days, for an address
+  --            that already HAS an account. Accepting it is what creates the
+  --            membership — the inviting organization gets nothing until then.
+  purpose       TEXT NOT NULL DEFAULT 'login',
+  -- set for 'join' only; in the CREATE TABLE (not a later statement) because
+  -- this file is applied before the migration that adds them to an old database
+  org_id        UUID REFERENCES organizations(id) ON DELETE CASCADE,
+  role          TEXT
 );
 
 -- pending OAuth state (CSRF for the Google login roundtrip)
@@ -166,7 +176,13 @@ CREATE TABLE IF NOT EXISTS syslog_endpoints (
   -- identity — the kernel will not carry a packet from an address the peer's
   -- key does not own — so plain UDP becomes attributable and appliances that
   -- cannot carry a credential become reachable.
-  peer_pubkey   TEXT,
+  --
+  -- One key, one endpoint, anywhere on the instance (migration 045). The
+  -- gateway keys its interface by public key, so a second endpoint naming the
+  -- same key REPLACES the first one's allowed address there — and a public key
+  -- is public, so registering somebody else's took their tunnel down. A column
+  -- `UNIQUE` for the same reason as `tunnel_ip` below; many NULLs are allowed.
+  peer_pubkey   TEXT UNIQUE,
   -- An inner address belongs to exactly one endpoint, across every
   -- organisation. That is the whole tenant boundary of the tunnel path, and it
   -- is a column constraint HERE rather than a `CREATE UNIQUE INDEX` below —
@@ -189,6 +205,44 @@ CREATE TABLE IF NOT EXISTS syslog_endpoints (
 CREATE INDEX IF NOT EXISTS idx_syslog_endpoints_org ON syslog_endpoints(org_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_syslog_endpoints_key ON syslog_endpoints(api_key_id)
   WHERE api_key_id IS NOT NULL;
+
+-- A released tunnel address rests before it is handed out again (migration 045).
+-- Everything arriving through the tunnel is attributed by its inner address, and
+-- the gateway learns an endpoint is gone only at its next poll — so an address
+-- reallocated at once turned the old peer's lines into the NEXT organisation's.
+--
+-- A table with NO foreign key, written by a trigger, because the release that
+-- matters most is the one no route sees: deleting an ORGANISATION cascades its
+-- endpoints away, and a cascade runs no application code. The rest used to live
+-- in a settings row the endpoint DELETE route wrote, so every other way an
+-- endpoint could disappear handed its address straight back out. A trigger is
+-- the one place a cascade cannot skip. The primary key bounds the table by the
+-- size of the pool; the allocator reads only rows younger than the window.
+CREATE TABLE IF NOT EXISTS tunnel_released_ips (
+  ip            TEXT PRIMARY KEY,
+  released_at   BIGINT NOT NULL              -- unix ms, the database's clock
+);
+-- No `WHEN (...)` and no `UPDATE OF tunnel_ip` on the trigger: both name a
+-- column, and this file runs BEFORE migrations on every existing install (see
+-- `tunnel_ip` above). The function body is only resolved when it runs.
+CREATE OR REPLACE FUNCTION opscat_rest_tunnel_ip() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.tunnel_ip IS NOT NULL THEN
+    IF TG_OP = 'DELETE' THEN
+      INSERT INTO tunnel_released_ips (ip, released_at)
+        VALUES (OLD.tunnel_ip, (extract(epoch FROM clock_timestamp()) * 1000)::bigint)
+        ON CONFLICT (ip) DO UPDATE SET released_at = EXCLUDED.released_at;
+    ELSIF TG_OP = 'UPDATE' AND NEW.tunnel_ip IS DISTINCT FROM OLD.tunnel_ip THEN
+      INSERT INTO tunnel_released_ips (ip, released_at)
+        VALUES (OLD.tunnel_ip, (extract(epoch FROM clock_timestamp()) * 1000)::bigint)
+        ON CONFLICT (ip) DO UPDATE SET released_at = EXCLUDED.released_at;
+    END IF;
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER trg_syslog_endpoints_rest_ip
+  AFTER DELETE OR UPDATE ON syslog_endpoints
+  FOR EACH ROW EXECUTE FUNCTION opscat_rest_tunnel_ip();
 
 CREATE TABLE IF NOT EXISTS logs (
   id            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -641,6 +695,21 @@ CREATE TABLE IF NOT EXISTS ingest_stats (
   PRIMARY KEY (org_id, bucket)
 );
 
+-- Daily allowances (lib/day-budget.js): mail recipients, events pushed at the
+-- event endpoints, speech chunks on the platform's key. Counted in memory and
+-- written behind every minute as a DELTA (n = n + delta), so a restart keeps
+-- the day's count and two app processes add up instead of overwriting each
+-- other. `key` is the organization id as text; `day` the UTC day start in ms.
+-- `told` = the first refusal of the day was already audited.
+CREATE TABLE IF NOT EXISTS day_budgets (
+  budget        TEXT NOT NULL,
+  key           TEXT NOT NULL,
+  day           BIGINT NOT NULL,
+  n             BIGINT NOT NULL DEFAULT 0,
+  told          BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (budget, key, day)
+);
+
 -- per-MINUTE ingest counters, kept for 48h only (retention.js). The hourly table
 -- above cannot answer "what burst must the ingest survive": a 30-second spike of
 -- 5k lines/s disappears almost completely into an hour's average, and that average
@@ -947,7 +1016,12 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   name          TEXT NOT NULL,
   redirect_uris TEXT NOT NULL,               -- json array
   scopes        TEXT NOT NULL,               -- csv, the most this client may ever request
-  created_at    BIGINT NOT NULL
+  created_at    BIGINT NOT NULL,
+  -- What the DCR sweep reads (lib/oauth.js § sweepClients): the first token issue
+  -- from a code exchange — NULL means the client never completed an
+  -- authorization — and the last token issue of any kind.
+  authorized_at  BIGINT,
+  last_active_at BIGINT
 );
 
 -- Authorization codes: single-use, short-lived, PKCE-bound. Stored hashed so a
@@ -986,7 +1060,18 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   resource      TEXT,                        -- RFC 8707 audience this token may drive
   expires_at    BIGINT NOT NULL,
   created_at    BIGINT NOT NULL,
-  last_used_at  BIGINT
+  last_used_at  BIGINT,
+  -- Refresh-token reuse detection (lib/oauth.js § rotateRefresh). `grant_id`
+  -- names one completed authorization and every pair rotated out of it;
+  -- `parent_hash` the refresh token a row was rotated from (NULL for the code
+  -- exchange). A consumed refresh token is KEPT, with `rotated_at`, until its
+  -- own expiry — presenting it again is reuse and revokes the grant. A
+  -- successor invalidated by a lost-response retry gets `revoked_at` instead.
+  -- No index of their own: every lookup also names `client_id`, which has one.
+  grant_id      TEXT NOT NULL,
+  parent_hash   TEXT,
+  rotated_at    BIGINT,
+  revoked_at    BIGINT
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user ON oauth_tokens(user_id, org_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id);
@@ -1181,13 +1266,32 @@ CREATE TABLE IF NOT EXISTS contact_methods (
   -- An UNVERIFIED sms/voice method is never used: a wrong number costs money on
   -- every escalation and rings a stranger at 03:00. The code is hashed, expires,
   -- and the try counter is what stops six digits being brute-forced.
+  --
+  -- For sms/voice `verified_at` is always NULL: a verification belongs to the
+  -- ORGANIZATION whose provider sent the code (contact_method_verifications,
+  -- migration 046). For push/app it is the time the method was added.
   verified_at   BIGINT,
   verify_hash   TEXT,
   verify_expires_at BIGINT,
   verify_tries  BIGINT NOT NULL DEFAULT 0,
+  -- The organization whose provider sent the pending code — the only one that
+  -- may turn it into a verification.
+  verify_org_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
   created_at    BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_contact_methods_user ON contact_methods(user_id);
+
+-- Where an sms/voice number is VERIFIED: one row per organization that proved
+-- it. The code is sent by that organization's provider on that organization's
+-- plan — and on the bring-your-own `webhook` provider the organization receives
+-- the code itself, so its proof is good for its own alerts and nobody else's.
+-- A number verified in A is unverified in B until B has sent a code of its own.
+CREATE TABLE IF NOT EXISTS contact_method_verifications (
+  method_id     BIGINT NOT NULL REFERENCES contact_methods(id) ON DELETE CASCADE,
+  org_id        UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  verified_at   BIGINT NOT NULL,
+  PRIMARY KEY (method_id, org_id)
+);
 
 -- "push now, SMS after 5 minutes" — the recipient moves off the rule and onto
 -- the person, so a colleague leaving means editing one place instead of every

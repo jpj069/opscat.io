@@ -377,6 +377,15 @@ async function main() {
     chk('a bad device is refused', (await post('/v1/push/relay', { device: device('nothex'), notification: note })).status === 400);
     chk('a notification without a title is refused', (await post('/v1/push/relay', { device: device(), notification: { body: 'x' } })).status === 400);
     chk('…and neither reached Apple', apple.length === 0);
+    // Our own alerts never take the relay, so a relayed one that names THIS
+    // server is somebody speaking in our name to a phone that is signed in here.
+    const forged = await post('/v1/push/relay', { device: device(TOKEN),
+      notification: { ...note, server: 'http://127.0.0.1:3175', alertId: 1, orgId: 'any' } });
+    chk('a relayed notification that claims to come from THIS server is refused', forged.status === 400, `${forged.status}`);
+    const forgedPath = await post('/v1/push/relay', { device: device(TOKEN),
+      notification: { ...note, server: 'http://127.0.0.1:3175/some/path?x=1' } });
+    chk('…however the address is spelled', forgedPath.status === 400, `${forgedPath.status}`);
+    chk('…and nothing was sent to the phone', apple.length === 0, `${apple.length}`);
     appleScript = () => ({ status: 410, body: JSON.stringify({ reason: 'Unregistered' }) });
     const gone = await post('/v1/push/relay', { device: device(TOKEN), notification: note });
     chk('a retired device comes back as 410 gone, which is what the sender deletes on', gone.status === 410 && gone.j.gone === true, `${gone.status} ${JSON.stringify(gone.j)}`);

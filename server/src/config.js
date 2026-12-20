@@ -159,6 +159,11 @@ module.exports = {
     clientSecret: process.env.GITHUB_CLIENT_SECRET || null,
   },
   signupsOpen: (process.env.OPSCAT_SIGNUPS_OPEN || '1') === '1',
+  // A self-service signup creates its organization as `pending`: nobody can sign
+  // in to it until a platform super-admin approves it (Platform › Organizations).
+  // ON unless explicitly switched off — an instance that forgets to set this
+  // must fail towards "a stranger waits", never towards "a stranger is in".
+  signupApproval: (process.env.OPSCAT_SIGNUP_APPROVAL || '1') !== '0',
   // BYO-cloud cost guard: max live sensor nodes per org (reconcile is the net).
   sensorNodeCapPerOrg: int(process.env.OPSCAT_MAX_BYO_NODES, 20),
   cookieSecure: bool(process.env.OPSCAT_COOKIE_SECURE, true),

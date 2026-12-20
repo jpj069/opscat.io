@@ -30,7 +30,9 @@ const crypto = require('crypto');
 const dns = require('dns');
 const net = require('net');
 const q = require('../db/shim');
+const { orgUsableSql } = require('../lib/org-state');
 const { now } = require('../util');
+const ssrf = require('../lib/ssrf');
 const pipeline = require('./pipeline');
 
 // ---- zones -----------------------------------------------------------------
@@ -513,7 +515,8 @@ const upsertListing = q.prepare(`INSERT INTO reputation_listings
     tier = excluded.tier, name = excluded.name`);
 const resolveListing = q.prepare('UPDATE reputation_listings SET resolved_at = ? WHERE id = ?');
 const setRdns = q.prepare('UPDATE reputation_assets SET rdns = ? WHERE id = ?');
-const enabledAssets = q.prepare('SELECT * FROM reputation_assets WHERE enabled = 1');
+const enabledAssets = q.prepare(`SELECT a.* FROM reputation_assets a JOIN organizations o ON o.id = a.org_id
+  WHERE a.enabled = 1 AND ${orgUsableSql('o')}`);
 
 const jsonOrNull = (v) => (v && v.length ? JSON.stringify(v) : null);
 
@@ -575,6 +578,7 @@ async function syncListings(assetId, found, answeredKeys, ts) {
 // Google resolve their MX names to the same few addresses anyway, so the cap
 // almost never bites in practice.
 const MX_MAX_ADDRESSES = 3;
+const MX_MAX_NAMES = 10;      // MX names looked at per domain, best priority first
 
 // Mail providers whose MX only ACCEPTS mail. Checking these was a mistake in the
 // first version, and the reason is worth stating precisely, because the earlier
@@ -643,7 +647,10 @@ async function checkMxHosts(asset, timeoutMs, injectedResolver) {
   const seenProviders = new Set();
   const targets = [];
   const delegated = [];
-  for (const mx of mxs.sort((a, b) => a.priority - b.priority)) {
+  // The record is the target domain's, i.e. written by whoever owns it: without
+  // a bound, five hundred MX names that each run into the timeout hold this run
+  // (and its place in the tick) for as long as their owner likes.
+  for (const mx of mxs.sort((a, b) => a.priority - b.priority).slice(0, MX_MAX_NAMES)) {
     const host = String(mx.exchange).replace(/\.$/, '');
     const provider = mxProviderOf(host);
     if (provider) {
@@ -714,7 +721,10 @@ async function runAsset(asset, timeoutMs = DEFAULT_TIMEOUT_MS, injectedResolver 
   // Reverse DNS names the asset in operator terms — "mail4.link11.com" says far
   // more in a table than "85.131.131.20". Best-effort: a sender without a PTR is
   // a finding of its own, not a reason to fail the run.
-  if (asset.kind === 'ip') {
+  // Never for a private address: its PTR is answered by OUR resolver with the
+  // name of a machine in OUR network (the route refuses such a target now; this
+  // is for the rows that predate the refusal).
+  if (asset.kind === 'ip' && (injectedResolver || !ssrf.isPrivateAddress(asset.target))) {
     try {
       const names = await (injectedResolver || dns.promises).reverse(asset.target);
       const rdns = names && names.length ? String(names[0]).slice(0, 253) : null;

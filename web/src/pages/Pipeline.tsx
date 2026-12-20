@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api';
 import { useApp } from '../state';
-import { SEV, alpha, fmtBytes, fmtHistory, relTime, sevColor } from '../format';
+import { SEV, alpha, fmtBytes, fmtHistory, fmtTime, relTime, sevColor } from '../format';
 import { Card, Button, ChartSkeleton, Toggle,
   KpiCard, LineChart, Modal, Flyout, Field, TableScroll, TableSkeleton, Input, Tabs, Segmented,
   PageHeader, COL } from '../ui';
@@ -164,10 +164,11 @@ function Classifiers() {
   const [saved, setSaved] = useState(false);
   const [err, setErr] = useState('');
   const [dryRun, setDryRun] = useState<ClassifierRule | null>(null);
+  const [suspendedUntil, setSuspendedUntil] = useState<number | null>(null);
 
   useEffect(() => {
     api.get<ClassifiersResponse>('/api/admin/pipeline/classifiers')
-      .then((r) => { setBuiltin(r.builtin); setCustom(r.custom); })
+      .then((r) => { setBuiltin(r.builtin); setCustom(r.custom); setSuspendedUntil(r.suspendedUntil ?? null); })
       .catch((e) => setErr(e instanceof ApiError ? e.message : 'network error'));
   }, []);
 
@@ -212,6 +213,21 @@ function Classifiers() {
           of logs, then switch it live.
         </div>
         {err && <div className="text-sm" style={{ color: SEV.critical, marginBottom: 8 }}>{err}</div>}
+        {/* Both notes are the engine's rule budget speaking (server: engine/pipeline.js).
+            They are stated here because the alternative is a rule that silently
+            stopped classifying, which reads as "nothing matched". */}
+        {suspendedUntil !== null && (
+          <div className="text-sm" style={{ color: SEV.high, marginBottom: 8 }}>
+            Custom rules are switched off until {fmtTime(suspendedUntil)}: they repeatedly took too
+            long on incoming logs. The built-in rules keep classifying in the meantime.
+          </div>
+        )}
+        {custom.some((c) => c.quarantined) && (
+          <div className="text-sm" style={{ color: SEV.high, marginBottom: 8 }}>
+            A rule marked <b>too slow</b> was switched to draft automatically: its pattern could
+            not finish a single log line in time. Change the pattern before switching it back on.
+          </div>
+        )}
         <TableScroll cols={GRID} minWidth={760}>
           <div className="tbl-head" style={{ padding: '8px 0' }}>
             <span>Pattern (regex)</span><span>Flags</span><span>Event name</span>
@@ -239,8 +255,9 @@ function Classifiers() {
               <span className="row" style={{ gap: 6 }}>
                 <Toggle on={c.enabled !== false} disabled={!isAdmin}
                   onClick={() => edit(i, { enabled: c.enabled === false })} />
-                <span className={`text-2xs ${c.enabled === false ? 'text-text3' : 'text-text2'}`}>
-                  {c.enabled === false ? 'draft' : 'live'}</span>
+                <span className={`text-2xs ${c.enabled === false ? 'text-text3' : 'text-text2'}`}
+                  style={c.enabled === false && c.quarantined ? { color: SEV.high } : undefined}>
+                  {c.enabled !== false ? 'live' : c.quarantined ? 'too slow' : 'draft'}</span>
               </span>
               <span className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
                 <Button size="sm" disabled={!c.pattern} title="What would this rule have done in the last 24h?"

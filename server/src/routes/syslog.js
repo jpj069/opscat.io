@@ -121,23 +121,55 @@ function checkMode(mode) {
   return mode;
 }
 
+/* A released address rests before it is handed out again.
+ *
+ * Everything that arrives through the tunnel is attributed by its inner
+ * address, and the gateway learns that an endpoint is gone only at its next
+ * poll (five minutes by default). Until then the deleted endpoint's WireGuard
+ * peer is still configured there and still sends from that address — so an
+ * address reallocated straight away turned the old peer's lines into the NEXT
+ * organization's logs. Thirty minutes is six polls.
+ *
+ * The rest is written by a TRIGGER on syslog_endpoints (schema.sql), not here.
+ * It used to be written by the DELETE route below, which meant the release no
+ * route sees — an organization deleted, its endpoints cascading away with it —
+ * handed every one of its addresses straight back out. The comparison runs on
+ * the database's clock because the trigger stamps with it. */
+const RELEASE_REST_MS = 30 * 60 * 1000;
+const qResting = q.prepare(`SELECT ip FROM tunnel_released_ips
+  WHERE released_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint - ?`);
+
 /**
  * Allocate the next inner address, INSIDE the caller's transaction.
  *
  * It reads what is taken and proposes the lowest free one, which is a race by
  * construction: two of these running at once read the same set and propose the
- * same address. That is fine and deliberate — the unique index (migration 031)
- * is what actually decides, and the loser's whole transaction rolls back. The
- * retry is here rather than at the call site because the call site would have
- * to know that a 23505 on THIS column means "try again" while one on another
- * means something else entirely.
+ * same address. The unique index (migration 031) is what actually decides, and
+ * the loser's whole transaction rolls back.
  */
 async function allocateIp() {
   const rows = await q.prepare(
     'SELECT tunnel_ip FROM syslog_endpoints WHERE tunnel_ip IS NOT NULL').all();
-  const ip = wg.nextIp(config.tunnelNet, rows.map((r) => r.tunnel_ip));
+  const resting = await qResting.all(RELEASE_REST_MS);
+  const ip = wg.nextIp(config.tunnelNet, [...rows.map((r) => r.tunnel_ip), ...resting.map((r) => r.ip)]);
   if (!ip) throw new ApiProblem(507, 'the tunnel address pool is exhausted');
   return ip;
+}
+
+/* One WireGuard key, one endpoint — anywhere on the instance. The gateway keys
+ * its interface by public key, so a second endpoint naming the same key
+ * REPLACES the first one's allowed address there, and a public key is exactly
+ * that: public. Registering somebody else's took their tunnel down.
+ *
+ * Decided by the unique index (schema.sql / migration 045) and nothing else.
+ * It used to be a read before the write, which two requests in the same instant
+ * could both pass; keeping the read as a "fast path" would leave the index's
+ * refusal reachable only under a race, i.e. untested. A violation of THIS
+ * constraint is the caller's mistake and a 409; any other one (an address
+ * collision between two concurrent creates) is not, and stays what it was. */
+const PEER_KEY_TAKEN = 'that WireGuard public key is already registered — generate a new key pair for this endpoint';
+function peerKeyConflict(e) {
+  return !!(e && e.isUniqueViolation && /peer_pubkey/.test(String(e.constraint || '')));
 }
 
 /** A peer key is interpolated into two config files; see lib/wireguard.js. */
@@ -176,7 +208,7 @@ route({
   tags: ['Syslog'], auth: 'session',
   middleware: [sec.requireRole('lead')],
   body: S.CreateBody,
-  responses: { 200: S.EndpointWithConfig, 400: S.ErrorResponse, 402: S.ErrorResponse },
+  responses: { 200: S.EndpointWithConfig, 400: S.ErrorResponse, 402: S.ErrorResponse, 409: S.ErrorResponse },
 }, async ({ req }) => {
   const { name, devicePrefix, collectorHost } = req.body || {};
   if (!isStr(name, 100)) throw new ApiProblem(400, 'name required');
@@ -192,6 +224,8 @@ route({
    * merely stop after it. */
   let created = null;
   let key = null;
+  /* A taken peer key is refused by the index INSIDE this transaction, so the
+   * key minted a line earlier rolls back with it — the 409 leaves nothing. */
   await q.withTx(async () => {
     const minted = await mintKey(req.orgId, name.trim(), req.user.id);
     /* Allocated inside the same transaction as the row that holds it, so a plan
@@ -211,7 +245,7 @@ route({
     }
     key = minted.key;
     created = await qOne.get(r.id, req.orgId);
-  });
+  }).catch((e) => { throw peerKeyConflict(e) ? new ApiProblem(409, PEER_KEY_TAKEN) : e; });
 
   sec.audit(req.user.id, 'syslog_endpoint_create', name.trim(), req.orgId);
   return Object.assign(view(created), {
@@ -229,7 +263,7 @@ route({
   tags: ['Syslog'], auth: 'session',
   middleware: [sec.requireRole('lead')],
   params: S.IdParam, body: S.PatchBody,
-  responses: { 200: S.Endpoint, 400: S.ErrorResponse, 404: S.ErrorResponse },
+  responses: { 200: S.Endpoint, 400: S.ErrorResponse, 404: S.ErrorResponse, 409: S.ErrorResponse },
 }, async ({ req }) => {
   const e = await qOne.get(req.params.id, req.orgId);
   if (!e) throw new ApiProblem(404, 'endpoint not found');
@@ -267,7 +301,10 @@ route({
       enabled === undefined ? null : (enabled ? 1 : 0),
       mode === undefined ? null : mode,
       nextPeer, nextIp,
-      e.id, req.orgId);
+      e.id, req.orgId)
+    // Re-sending the endpoint's OWN key writes the same value and conflicts
+    // with nothing; only another endpoint's key reaches this.
+    .catch((err) => { throw peerKeyConflict(err) ? new ApiProblem(409, PEER_KEY_TAKEN) : err; });
   // The key's name is what lands in `logs.source`, so a rename has to reach it
   // or the endpoint and its own log lines stop agreeing.
   if (name !== undefined && e.api_key_id) {
@@ -371,6 +408,7 @@ route({
     }
     await q.prepare('DELETE FROM syslog_endpoints WHERE id = ? AND org_id = ?').run(e.id, req.orgId);
   });
+  // The address rests by itself: the DELETE fired the trigger in schema.sql.
   sec.audit(req.user.id, 'syslog_endpoint_delete', e.name, req.orgId);
   return { ok: true };
 });

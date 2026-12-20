@@ -64,6 +64,8 @@ const { addMembership, schemaVersion } = require('./src/db');
 const q = require('./src/db/shim');
 const { hashPassword, now, sha256, newId, DEFAULT_ORG_ID } = require('./src/util');
 const config = require('./src/config');
+const sec = require('./src/security');
+const plans = require('./src/plans');
 
 const BASE = 'http://127.0.0.1:3119';
 const PASS = 'e2e-user-password-1';
@@ -436,18 +438,139 @@ async function main() {
   await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
     VALUES (?, 'Other Org', 'other', 'enterprise', 'active', ?)`).run(otherOrgId, now());
   const outsider = await mkUser('outsider@e2e.test', 'admin', otherOrgId);
+  await q.prepare("UPDATE users SET name = 'Olivia Outsider' WHERE id = ?").run(outsider.id);
+  const O = await login('outsider@e2e.test');
+  const member = (uid, orgId) => q.prepare('SELECT role FROM memberships WHERE user_id = ? AND org_id = ?').get(uid, orgId);
+  const joinRows = async (uid) => (await tokensFor(uid)).filter((t) => t.purpose === 'join');
+  // The auth limiter (10/min per address) is real and this file redeems more
+  // links than that. Nothing below is about the limiter, so its bucket for
+  // link redemption is emptied rather than waited out six seconds a link.
+  const redeem = (token) => {
+    for (const k of sec.authLimiter.buckets.keys()) if (k.startsWith('mt:')) sec.authLimiter.buckets.delete(k);
+    return anon('POST', '/api/auth/magic-login', { token });
+  };
+
+  // a third organization the invited account has nothing to do with
+  const tinyOrg = newId();
+  await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
+    VALUES (?, 'Tiny Org', 'tiny', 'free', 'active', ?)`).run(tinyOrg, now());
+  await mkUser('tiny-admin@e2e.test', 'admin', tinyOrg);
+  await mkUser('tiny-two@e2e.test', 'analyst', tinyOrg);
+  const filler = await mkUser('filler@e2e.test', 'analyst', otherOrgId);
+  const T = await login('tiny-admin@e2e.test');
+
+  // ── 13. an EXISTING account is asked, not attached ────────────────────────
+  // `users` is one row per address across every organization. Typing a known
+  // address used to make that account a member on the spot.
+  const mailsBefore = MAILS.length;
   const addExisting = await call(admin, 'POST', '/api/admin/users',
     { email: 'outsider@e2e.test', name: 'Out Sider', role: 'lead' });
-  chk('an existing account is attached to the org, not re-created',
-    addExisting.j.added === true && addExisting.j.invited === undefined, JSON.stringify(addExisting.j));
+  chk('an existing account is INVITED to join — the answer attaches nothing and carries no account id',
+    addExisting.status === 200 && addExisting.j.invited === true && addExisting.j.added === undefined
+    && addExisting.j.id === undefined, JSON.stringify(addExisting.j));
+  chk('…no membership exists until its owner accepts', !(await member(outsider.id, DEFAULT_ORG_ID)));
   chk('its password is left alone', (await userRow('outsider@e2e.test')).pass_hash !== '');
-  chk('and it got no invitation mail', lastMail().to[0] !== 'outsider@e2e.test');
+  const joinMail = lastMail();
+  chk('…one mail went to the account\'s own address, saying what accepting does',
+    MAILS.length === mailsBefore + 1 && joinMail.to[0] === 'outsider@e2e.test'
+    && /invited to join/i.test(joinMail.subject) && /as lead/.test(joinMail.text) && !!tokenIn(joinMail)
+    && joinMail.text.includes(tokenIn(joinMail)), `${joinMail.to} / ${joinMail.subject}`);
+  const jr = await joinRows(outsider.id);
+  chk('…the link is a hashed, expiring `join` token naming this organization and the offered role',
+    jr.length === 1 && jr[0].token_hash === sha256(tokenIn(joinMail)) && jr[0].org_id === DEFAULT_ORG_ID
+    && jr[0].role === 'lead' && jr[0].used_at === null
+    && Math.abs(Number(jr[0].expires_at) - Number(jr[0].created_at) - 7 * 86400000) < 1000, JSON.stringify(jr));
+
+  const listed = (await call(admin, 'GET', '/api/admin/users')).j.find((u) => u.email === 'outsider@e2e.test');
+  chk('the user list shows the invitation — with what the admin typed and nothing the account holds',
+    !!listed && listed.invitation === true && listed.pending === true && listed.role === 'lead'
+    && listed.name === 'outsider' && listed.lastSeenAt === null && !JSON.stringify(listed).includes('Olivia'),
+    JSON.stringify(listed));
+  const roleEarly = await call(admin, 'PATCH', `/api/admin/users/${outsider.id}`, { role: 'admin' });
+  chk('an invited account is not a member: the organization cannot edit it', roleEarly.status === 404, String(roleEarly.status));
+
+  // asking for a sign-in link must not void the invitation (same table)
+  await anon('POST', '/api/auth/magic-link', { email: 'outsider@e2e.test' });
+  chk('requesting a sign-in link leaves the invitation alone', (await joinRows(outsider.id)).length === 1);
+  const firstJoinToken = tokenIn(joinMail);
+
+  // a second invitation supersedes the first — one live link per organization
+  const reinvite = await call(admin, 'POST', '/api/admin/users',
+    { email: 'outsider@e2e.test', name: 'x', role: 'analyst' });
+  const secondJoinToken = tokenIn(lastMail());
+  chk('inviting again replaces the earlier link instead of adding a second one',
+    reinvite.j.invited === true && secondJoinToken !== firstJoinToken && (await joinRows(outsider.id)).length === 1
+    && (await joinRows(outsider.id))[0].role === 'analyst');
+  chk('…and the earlier link is dead', (await redeem(firstJoinToken)).status === 401 && !(await member(outsider.id, DEFAULT_ORG_ID)));
+
+  // taking it back: only the inviting organization, and then the link is dead
+  // asked by an organization the account is NOT in (so the route reaches the
+  // invitation path at all) and by the account's own — neither is the inviter
+  const foreignRevoke = await call(T, 'PATCH', `/api/admin/users/${outsider.id}`, { revokeInvitation: true });
+  const ownOrgRevoke = await call(O, 'PATCH', `/api/admin/users/${outsider.id}`, { revokeInvitation: true });
+  chk('another organization cannot withdraw this one\'s invitation',
+    foreignRevoke.status === 404 && ownOrgRevoke.j?.revoked !== true,
+    `${foreignRevoke.status} ${JSON.stringify(foreignRevoke.j)} / ${JSON.stringify(ownOrgRevoke.j)}`);
+  chk('…it is still there', (await joinRows(outsider.id)).length === 1);
+  const revoke = await call(admin, 'PATCH', `/api/admin/users/${outsider.id}`, { revokeInvitation: true });
+  chk('the inviting organization can withdraw it', revoke.status === 200 && revoke.j.revoked === true, JSON.stringify(revoke.j));
+  chk('…a withdrawn link joins nothing',
+    (await redeem(secondJoinToken)).status === 401 && !(await member(outsider.id, DEFAULT_ORG_ID))
+    && !(await call(admin, 'GET', '/api/admin/users')).j.some((u) => u.email === 'outsider@e2e.test'));
+  chk('withdrawing twice is a 404, not a second success',
+    (await call(admin, 'PATCH', `/api/admin/users/${outsider.id}`, { revokeInvitation: true })).status === 404);
+
+  // accepting: the membership is created by the person it is about
+  await call(admin, 'POST', '/api/admin/users', { email: 'outsider@e2e.test', name: 'x', role: 'lead' });
+  const acceptTok = tokenIn(lastMail());
+  const accepted = await redeem(acceptTok);
+  chk('opening the link signs its owner in and names the organization joined',
+    accepted.status === 200 && accepted.j.user?.email === 'outsider@e2e.test' && typeof accepted.j.joined === 'string'
+    && accepted.j.invited === false && !!accepted.cookie, JSON.stringify(accepted.j));
+  chk('…the membership exists now, in the offered role', (await member(outsider.id, DEFAULT_ORG_ID))?.role === 'lead');
+  const sidRow = await q.prepare('SELECT active_org_id FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').get(outsider.id);
+  chk('…and the session opens in the organization just joined', sidRow?.active_org_id === DEFAULT_ORG_ID, JSON.stringify(sidRow));
+  chk('…the joining is in that organization\'s audit trail, under the member\'s own name',
+    !!(await q.prepare("SELECT 1 FROM audit_log WHERE org_id = ? AND user_id = ? AND action = 'member_joined'")
+      .get(DEFAULT_ORG_ID, outsider.id)));
+  chk('the link works once', (await redeem(acceptTok)).status === 401);
+  const asMember = (await call(admin, 'GET', '/api/admin/users')).j.find((u) => u.email === 'outsider@e2e.test');
+  chk('once accepted the row is an ordinary member', !!asMember && asMember.invitation === undefined && asMember.name === 'Olivia Outsider');
   chk('adding the same account twice is refused',
     (await call(admin, 'POST', '/api/admin/users',
       { email: 'outsider@e2e.test', name: 'Out Sider', role: 'lead' })).status === 409);
-  chk('outsider still belongs to its own org',
-    await q.prepare('SELECT 1 FROM memberships WHERE user_id = ? AND org_id = ?')
-      .get(outsider.id, otherOrgId) !== undefined);
+  chk('outsider still belongs to its own org', !!(await member(outsider.id, otherOrgId)));
+
+  // an organization that cannot take the member refuses BEFORE the link is spent
+  plans.setEnforce(true); // community applies no seat cap; the cap is what is being asked here
+  try {
+    const tinyInv = await call(T, 'POST', '/api/admin/users', { email: 'outsider@e2e.test', name: 'x', role: 'analyst' });
+    const tinyTok = tokenIn(lastMail());
+    chk('fixture: an organization with a free seat can invite', tinyInv.j.invited === true, JSON.stringify(tinyInv.j));
+    await addMembership(filler.id, tinyOrg, 'analyst'); // the last seat goes to somebody else meanwhile
+    const full = await redeem(tinyTok);
+    chk('a link into an organization with no free seat is refused…', full.status === 402 && /no free seat/.test(full.j?.error || ''),
+      `${full.status} ${JSON.stringify(full.j)}`);
+    chk('…joins nothing, signs nobody in, and is NOT spent',
+      !(await member(outsider.id, tinyOrg)) && !full.cookie && (await joinRows(outsider.id)).some((t) => t.org_id === tinyOrg && t.used_at === null));
+    await q.prepare("UPDATE organizations SET status = 'suspended' WHERE id = ?").run(tinyOrg);
+    await q.prepare('DELETE FROM memberships WHERE user_id = ? AND org_id = ?').run(filler.id, tinyOrg);
+    const susp = await redeem(tinyTok);
+    chk('a link into a suspended organization is refused and joins nothing',
+      susp.status === 403 && !(await member(outsider.id, tinyOrg)) && !susp.cookie, `${susp.status} ${JSON.stringify(susp.j)}`);
+    await q.prepare("UPDATE organizations SET status = 'active' WHERE id = ?").run(tinyOrg);
+    const roomNow = await redeem(tinyTok);
+    chk('…and the same link works once the organization can take the member',
+      roomNow.status === 200 && (await member(outsider.id, tinyOrg))?.role === 'analyst', `${roomNow.status} ${JSON.stringify(roomNow.j)}`);
+  } finally { plans.setEnforce(false); }
+
+  // a self-hosted instance whose mail is down must still be able to add its own accounts
+  mailFails = true;
+  const direct = await call(admin, 'POST', '/api/admin/users', { email: 'filler@e2e.test', name: 'x', role: 'analyst' });
+  mailFails = false;
+  chk('community: a failed invitation mail falls back to attaching, and says so in the answer',
+    direct.status === 200 && direct.j.added === true && !!(await member(filler.id, DEFAULT_ORG_ID))
+    && (await joinRows(filler.id)).length === 0, JSON.stringify(direct.j));
 
   // ── summary ───────────────────────────────────────────────────────────────
   report();

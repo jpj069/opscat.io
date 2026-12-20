@@ -596,6 +596,198 @@ async function main() {
   chk('…and also skips the one assigned to a remote location',
     !ranLocally.includes(pinnedChk), `called: ${JSON.stringify(ranLocally)}`);
 
+  // ── 12. the budget on a tenant's rules ─────────────────────────────
+  /* A custom rule is a regular expression an org admin typed, executed on the
+   * thread every tenant shares. `(a+)+$` against forty `a`s and a `!` does not
+   * return in any useful sense of the word — so before `lib/deadline.js` this
+   * section could not have been written at all: the first ingest below would
+   * simply never have come back, for this org or any other.
+   *
+   * That is also how it fails without the guard. There is no red check to read:
+   * the harness hangs and the runner's timeout is what reports it.
+   *
+   * The elapsed-time bounds are deliberately loose (seconds, against a budget of
+   * a quarter of one). They are not measuring speed; they are telling "was
+   * interrupted" from "was not", and those differ by the age of the universe. */
+  const { getOrgSetting: getSetting12, setOrgSetting: setSetting12 } = require('./src/db');
+  const mkOrg = async (slug) => {
+    const id = newId();
+    await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
+      VALUES (?, ?, ?, 'free', 'active', ?)`).run(id, slug, slug, now());
+    return id;
+  };
+  const setRules = async (orgId, rules) => {
+    await setSetting12(orgId, 'classifiers', JSON.stringify(rules));
+    pipeline.loadClassifiers(orgId);
+  };
+  const storedRules = (orgId) => JSON.parse(getSetting12(orgId, 'classifiers') || '[]');
+  const auditCount = async (orgId, action) => (await q.prepare(
+    'SELECT COUNT(*) c FROM audit_log WHERE org_id = ? AND action = ?').get(orgId, action)).c;
+  const eventNames = async (orgId) => (await q.prepare(
+    'SELECT name FROM events WHERE org_id = ? ORDER BY name').all(orgId)).map((r) => r.name);
+
+  const EVIL = '(a+)+$';
+  const TRIGGER = 'a'.repeat(40) + '!';
+  const org12 = await mkOrg('budget-a');
+  await setRules(org12, [
+    { pattern: 'badge (\\w+)', flags: 'i', name: 'before_rule', severity: 70, targetGroup: 1 },
+    { pattern: EVIL, flags: 'i', name: 'evil_rule', severity: 50 },
+    { pattern: 'tailmark', flags: 'i', name: 'after_rule', severity: 40 },
+  ]);
+  let t12 = Date.now();
+  const first12 = await pipeline.ingestLogs([
+    { device: 'd1', line: 'badge alpha' },
+    { device: 'd1', line: TRIGGER },
+    { device: 'd1', line: 'tailmark seen' },
+  ], 'e2e', org12);
+  let took12 = Date.now() - t12;
+  chk('a batch holding a line its own rule cannot finish still comes back',
+    took12 < 5000, `${took12}ms`);
+  chk('…with every line accepted — the line is data, only the rule is at fault',
+    first12.accepted === 3, JSON.stringify(first12));
+  const names12 = await eventNames(org12);
+  chk('…and the rules either side of the slow one classified their lines in that same batch',
+    names12.includes('before_rule') && names12.includes('after_rule'), JSON.stringify(names12));
+  let stored12 = storedRules(org12);
+  chk('the slow rule was switched to a DRAFT in the stored list',
+    stored12[1].enabled === false, JSON.stringify(stored12[1]));
+  chk('…marked with when, so the screen can say why',
+    typeof stored12[1].quarantined === 'string' && !Number.isNaN(Date.parse(stored12[1].quarantined)),
+    JSON.stringify(stored12[1]));
+  chk('…and no other rule was touched',
+    stored12[0].enabled !== false && stored12[2].enabled !== false
+      && !stored12[0].quarantined && !stored12[2].quarantined, JSON.stringify(stored12));
+  await untilAsync(async () => (await auditCount(org12, 'classifier_quarantined')) >= 1);
+  chk('the switch-off is in the ORG\'s audit trail',
+    (await auditCount(org12, 'classifier_quarantined')) === 1,
+    `${await auditCount(org12, 'classifier_quarantined')} rows`);
+
+  t12 = Date.now();
+  const again12 = await pipeline.ingestLogs([{ device: 'd1', line: TRIGGER }], 'e2e', org12);
+  took12 = Date.now() - t12;
+  chk('the same line afterwards costs nothing: the rule is out of the chain',
+    again12.accepted === 1 && took12 < 200, `${took12}ms`);
+  chk('…and took no second strike',
+    (await auditCount(org12, 'classifier_quarantined')) === 1,
+    `${await auditCount(org12, 'classifier_quarantined')} rows`);
+  chk('one offence does not suspend the chain',
+    pipeline.listClassifiers(org12).suspendedUntil === null,
+    String(pipeline.listClassifiers(org12).suspendedUntil));
+
+  // The tester and the dry run take a pattern straight from a text field.
+  const reenable = async () => {
+    const rules = storedRules(org12);
+    rules[1] = { pattern: EVIL, flags: 'i', name: 'evil_rule', severity: 50 };
+    await setRules(org12, rules);
+  };
+  await reenable();
+  t12 = Date.now();
+  const tested12 = await pipeline.classifyGuarded(TRIGGER, 6, org12);
+  took12 = Date.now() - t12;
+  chk('the line tester is bounded by the same budget', took12 < 5000, `${took12}ms`);
+  chk('…and answers from the rules that remain', tested12 === null, JSON.stringify(tested12));
+  chk('…having switched the rule off again (second strike)',
+    storedRules(org12)[1].enabled === false, JSON.stringify(storedRules(org12)[1]));
+
+  t12 = Date.now();
+  const dry12 = await pipeline.backtest({ orgId: org12, pattern: EVIL, flags: 'i', name: 'x', hours: 1 });
+  took12 = Date.now() - t12;
+  chk('a dry run of a pattern that cannot finish is cut off and says so',
+    dry12.timedOut === true && took12 < 8000, `${took12}ms ${JSON.stringify({ t: dry12.timedOut, s: dry12.scanned })}`);
+
+  // Third strike inside the hour: the whole chain goes, not one rule.
+  await reenable();
+  await pipeline.ingestLogs([{ device: 'd1', line: TRIGGER }], 'e2e', org12);
+  const susp12 = pipeline.listClassifiers(org12).suspendedUntil;
+  chk('three strikes within an hour suspend the org\'s custom chain',
+    typeof susp12 === 'number' && susp12 > now() + 30 * 60000, String(susp12));
+  await untilAsync(async () => (await auditCount(org12, 'classifiers_suspended')) >= 1);
+  chk('…audited as such', (await auditCount(org12, 'classifiers_suspended')) === 1,
+    `${await auditCount(org12, 'classifiers_suspended')} rows`);
+  chk('a suspended chain classifies nothing of its own',
+    pipeline.classify('badge beta', 6, org12) === null, JSON.stringify(pipeline.classify('badge beta', 6, org12)));
+  const builtin12 = pipeline.classify('kernel panic - not syncing', 6, org12);
+  chk('…while the built-in rules keep working for that org',
+    !!builtin12 && builtin12.source === 'builtin', JSON.stringify(builtin12));
+  // Even re-saved live, the pattern cannot run while the chain is suspended.
+  await reenable();
+  t12 = Date.now();
+  await pipeline.ingestLogs([{ device: 'd1', line: TRIGGER }], 'e2e', org12);
+  chk('…so a re-saved slow rule costs nothing for the rest of the hour',
+    Date.now() - t12 < 200, `${Date.now() - t12}ms`);
+  // Another org is not affected by any of it.
+  const org12b = await mkOrg('budget-b');
+  await setRules(org12b, [{ pattern: 'badge (\\w+)', flags: 'i', name: 'their_rule', severity: 70, targetGroup: 1 }]);
+  const other12 = pipeline.classify('badge gamma', 6, org12b);
+  chk('a suspension is per organization',
+    !!other12 && other12.name === 'their_rule' && pipeline.listClassifiers(org12b).suspendedUntil === null,
+    JSON.stringify(other12));
+
+  /* The other cause, which needs the opposite answer. A hundred rules that are
+   * each quadratic on a line built for it: every `exec` finishes in a few
+   * milliseconds, so NO rule is guilty when tried alone — but a thousand of them
+   * are far past the budget. Nothing may be switched off; the batch goes
+   * through on the built-in rules and the org is told. */
+  const org12c = await mkOrg('budget-c');
+  const slowish = [{ pattern: 'badge (\\w+)', flags: 'i', name: 'fast_rule', severity: 70, targetGroup: 1 }];
+  for (let i = 0; i < 99; i++) slowish.push({ pattern: `x[^y]*y[^z]*z${i}q`, flags: 'i', name: `slow_${i}`, severity: 30 });
+  await setRules(org12c, slowish);
+  const quad = 'x'.repeat(2500);
+  t12 = Date.now();
+  const slow12 = await pipeline.ingestLogs(
+    [...Array.from({ length: 12 }, () => ({ device: 'd2', line: quad })), { device: 'd2', line: 'badge delta' }],
+    'e2e', org12c);
+  took12 = Date.now() - t12;
+  chk('a chain that is only slow in TOTAL is cut at the budget too',
+    slow12.accepted === 13 && took12 < 5000, `${took12}ms ${JSON.stringify(slow12)}`);
+  chk('…and no rule is switched off, because none is guilty on its own',
+    storedRules(org12c).every((r) => r.enabled !== false && !r.quarantined),
+    JSON.stringify(storedRules(org12c).filter((r) => r.enabled === false).map((r) => r.name)));
+  await untilAsync(async () => (await auditCount(org12c, 'classifier_budget_exceeded')) >= 1);
+  chk('…the org is told the batch went without its rules',
+    (await auditCount(org12c, 'classifier_budget_exceeded')) === 1
+      && (await auditCount(org12c, 'classifier_quarantined')) === 0,
+    `${await auditCount(org12c, 'classifier_budget_exceeded')} / ${await auditCount(org12c, 'classifier_quarantined')}`);
+  chk('…and that batch was classified by the built-in rules alone',
+    !(await eventNames(org12c)).includes('fast_rule'), JSON.stringify(await eventNames(org12c)));
+  const next12 = await pipeline.ingestLogs([{ device: 'd2', line: 'badge epsilon' }], 'e2e', org12c);
+  chk('the next batch has its rules back',
+    next12.events === 1 && (await eventNames(org12c)).includes('fast_rule'),
+    JSON.stringify(await eventNames(org12c)));
+
+  // A stored `g` flag makes exec stateful: the rule would match every OTHER line.
+  const org12d = await mkOrg('budget-d');
+  await setRules(org12d, [{ pattern: 'badge', flags: 'g', name: 'sticky', severity: 40 }]);
+  const g1 = pipeline.classify('badge one', 6, org12d);
+  const g2 = pipeline.classify('badge two', 6, org12d);
+  chk('a stored `g` flag cannot make a rule skip every second line',
+    !!g1 && !!g2 && g1.name === 'sticky' && g2.name === 'sticky', JSON.stringify([g1, g2]));
+
+  // The save route keeps the engine's note only while it still describes the rule.
+  const defRules = [
+    { pattern: 'kept', flags: 'i', name: 'kept', severity: 10, enabled: false, quarantined: '2026-12-19T10:00:00.000Z' },
+    { pattern: 'edited', flags: 'i', name: 'edited', severity: 10, enabled: false, quarantined: '2026-12-19T10:00:00.000Z' },
+    { pattern: 'relit', flags: 'i', name: 'relit', severity: 10, enabled: false, quarantined: '2026-12-19T10:00:00.000Z' },
+  ];
+  await setRules(DEFAULT_ORG_ID, defRules);
+  const put12 = await fetch(`${BASE}/api/admin/pipeline/classifiers`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', cookie: sess.cookie, 'X-OpsCat-CSRF': sess.csrf },
+    body: JSON.stringify({ classifiers: [
+      defRules[0],
+      { ...defRules[1], pattern: 'edited2' },
+      { ...defRules[2], enabled: true },
+      { pattern: 'forged', flags: 'i', name: 'forged', severity: 10, enabled: false, quarantined: '2026-12-19T10:00:00.000Z' },
+    ] }),
+  });
+  const after12 = storedRules(DEFAULT_ORG_ID);
+  chk('saving the rule list keeps "too slow" on an unchanged draft',
+    put12.status === 200 && after12[0].quarantined === defRules[0].quarantined, `${put12.status} ${JSON.stringify(after12[0])}`);
+  chk('…drops it when the pattern was changed', !after12[1].quarantined, JSON.stringify(after12[1]));
+  chk('…drops it when the rule was switched live', !after12[2].quarantined && after12[2].enabled !== false, JSON.stringify(after12[2]));
+  chk('…and does not take one from the client for a rule that never had it', !after12[3].quarantined, JSON.stringify(after12[3]));
+  await setRules(DEFAULT_ORG_ID, []);
+
   report();
 }
 

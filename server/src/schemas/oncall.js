@@ -260,9 +260,14 @@ const ContactMethodSchema = z.object({
   kind: z.string().describe('email | sms | voice | push | app | ntfy | …'),
   address: z.string().describe('MASKED. The full address is never returned, to anyone.'),
   label: z.string().nullable(),
-  verifiedAt: z.number().nullable(),
+  verifiedAt: z.number().nullable().describe(
+    'sms/voice: when THIS organization verified the number (a verification counts only in the organization '
+    + 'whose provider sent the code). Other kinds: when the method was added.'),
   createdAt: z.number(),
-  needsVerification: z.boolean(),
+  needsVerification: z.boolean().describe('sms/voice not verified for this organization.'),
+  verifiedElsewhere: z.boolean().describe(
+    'Needs verifying here, but is verified in another of the owner\'s organizations — so the screen can say '
+    + '"verify it here too" rather than "unverified".'),
   blockedReason: z.string().nullable().describe(
     'Why this method will not be used, in the words the notification log would use. '
     + 'A method that is quietly skipped is the failure mode.'),

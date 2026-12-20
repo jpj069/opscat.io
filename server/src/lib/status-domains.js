@@ -57,7 +57,9 @@ const newToken = () => `opscat-verify-${crypto.randomBytes(16).toString('hex')}`
 const challengeHost = (domain) => `${CHALLENGE_PREFIX}.${domain}`;
 
 const q = {
-  byDomain: store.prepare('SELECT id, org_id FROM status_pages WHERE domain = ?'),
+  byDomain: store.prepare('SELECT id, org_id, name, domain_verified_at FROM status_pages WHERE domain = ?'),
+  takeOver: store.prepare(`UPDATE status_pages SET domain = ?, domain_token = ?, domain_verified_at = ?
+    WHERE id = ?`),
   set: store.prepare(`UPDATE status_pages SET domain = ?, domain_token = ?, domain_verified_at = NULL
     WHERE id = ?`),
   verified: store.prepare('UPDATE status_pages SET domain_verified_at = ? WHERE id = ?'),
@@ -68,12 +70,48 @@ const q = {
 // Claiming a domain is always unverified — even re-claiming the same one, and
 // even for the page that already had it. Re-verification is cheap, and skipping
 // it after an edit is how a stale proof outlives the DNS it was proving.
-async function setDomain(page, rawDomain) {
+//
+// A domain another page holds UNVERIFIED is a claim, not a proof, and typing a
+// name into a form must not be able to keep its owner out forever. So the owner
+// can take it over — by showing the proof first. The token for that is derived
+// (page + domain + app secret) rather than random, so it is the same on every
+// attempt: publish it once, submit again, and the claim moves in one step,
+// already verified. Whoever squats the name cannot interfere, because the only
+// thing that moves it is a TXT record they cannot create.
+const contestToken = (page, domain) => `opscat-verify-${crypto.createHmac('sha256', config.secret)
+  .update(`domain-contest:${page.id}:${domain}`).digest('hex').slice(0, 32)}`;
+
+async function txtValues(host, resolver) {
+  try {
+    const records = await (resolver || buildResolver()).resolveTxt(host);
+    return (records || []).map((r) => (Array.isArray(r) ? r.join('') : String(r)));
+  } catch { return []; }
+}
+
+async function setDomain(page, rawDomain, resolver = null) {
   const domain = normalize(rawDomain);
   const problem = domainProblem(domain);
   if (problem) return { ok: false, error: problem };
   const taken = await q.byDomain.get(domain);
-  if (taken && taken.id !== page.id) return { ok: false, error: 'that domain is already in use' };
+  if (taken && taken.id !== page.id) {
+    if (taken.domain_verified_at) return { ok: false, error: 'that domain is already in use' };
+    const proof = contestToken(page, domain);
+    const host = challengeHost(domain);
+    if (!(await txtValues(host, resolver)).includes(proof)) {
+      return { ok: false, contested: true,
+        error: `that domain is claimed by another page that has not proven it — to take it over, `
+          + `publish a TXT record at ${host} with the value ${proof} and submit the domain again`,
+        record: { host, type: 'TXT', value: proof } };
+    }
+    // Release, then take: the unique index allows the name on one row.
+    await store.withTx(async () => {
+      await q.clear.run(taken.id);
+      await q.takeOver.run(domain, proof, now(), page.id);
+    });
+    return { ok: true, domain, token: proof, verified: true,
+      released: { pageId: taken.id, orgId: taken.org_id, name: taken.name },
+      record: { host, type: 'TXT', value: proof } };
+  }
   const token = newToken();
   await q.set.run(domain, token, page.id);
   return { ok: true, domain, token, record: { host: challengeHost(domain), type: 'TXT', value: token } };
@@ -84,7 +122,9 @@ async function clearDomain(page) { await q.clear.run(page.id); }
 // The resolver is injectable for the same reason it is in engine/reputation.js:
 // a test must be able to answer DNS deterministically, and the CI box has no
 // business making real queries about a customer's domain.
+let testResolver = null;
 function buildResolver(timeoutMs = 5000) {
+  if (testResolver) return testResolver;
   const r = new dnsPromises.Resolver({ timeout: timeoutMs, tries: 1 });
   return { resolveTxt: (name) => r.resolveTxt(name) };
 }
@@ -136,4 +176,7 @@ module.exports = {
   DOMAIN_RE, CHALLENGE_PREFIX,
   normalize, domainProblem, setDomain, clearDomain, verifyDomain, dnsInstructions,
   challengeHost, buildResolver, reservedHosts,
+  // Harness seam, same idea as mailer._setTestSink: the claim route resolves
+  // DNS itself now, and a test must never ask the internet about a domain.
+  _setTestResolver: (r) => { testResolver = r; },
 };

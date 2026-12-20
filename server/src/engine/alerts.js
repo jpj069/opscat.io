@@ -15,6 +15,9 @@ const mailer = require('../mailer');
 const alertMail = require('../lib/alert-mail');
 const pipeline = require('./pipeline');
 const { safeFetch } = require('../lib/ssrf');
+const providerError = require('../lib/provider-error');
+const orgMail = require('../lib/org-mail');
+const sec = require('../security');
 
 const getRules = store.prepare('SELECT * FROM alert_rules WHERE org_id = ? AND enabled = 1');
 // The cooldown is CLAIMED in one statement — insert the fire, or move fired_at
@@ -41,10 +44,22 @@ function severityLabel(s) {
 // string of HTML so that a caller cannot render the body one way and the
 // plaintext another; that split is exactly how the two e-mail call sites here
 // drifted into two copies of the same `<pre>`.
+//
+// The sender line and the daily allowance are the organization's, and both come
+// from lib/org-mail.js: in the cloud edition the address is always ours and a
+// tenant may only cause so much mail in a day. A refusal THROWS, so it lands in
+// the notification log as a failed delivery with the reason — never silently.
 async function sendEmail(recipients, mail, orgId = DEFAULT_ORG_ID) {
   if (!mailer.mailConfigured()) throw new Error('no mail transport configured (SMTP_HOST)');
-  const from = getOrgSetting(orgId, 'alert_email_from', 'OpsCat <alerts@opscat.io>');
-  await mailer.sendMail({ from, to: recipients, subject: mail.subject,
+  const to = (Array.isArray(recipients) ? recipients : [recipients]).filter(Boolean);
+  const budget = await orgMail.take(orgId, to.length);
+  if (!budget.ok) {
+    if (budget.first) {
+      sec.audit(null, 'mail_allowance_reached', `${budget.used} of ${budget.limit} recipients today`, orgId);
+    }
+    throw new Error(`daily e-mail allowance reached (${budget.limit} recipients a day on this plan)`);
+  }
+  await mailer.sendMail({ from: orgMail.senderFor(orgId), to, subject: mail.subject,
     html: mail.html, text: mail.text, headers: mail.headers });
 }
 
@@ -127,13 +142,23 @@ async function sendNtfy(url, title, text, severity) {
   if (!resp.ok) throw new Error(`ntfy ${resp.status}`);
 }
 
+const TELEGRAM_PHRASES = {
+  400: 'the provider rejected the request — check the chat id',
+  401: 'the provider refused the bot token',
+  403: 'the bot may not post to this chat',
+  404: 'the provider refused the bot token',
+};
+
 async function sendTelegram(botToken, chatId, title, text) {
   const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text: `${title}\n\n${text}` }),
   });
-  if (!resp.ok) throw new Error(`telegram ${resp.status}: ${(await resp.text()).slice(0, 100)}`);
+  // Telegram's `description` is prose ("Forbidden: bot was blocked by the
+  // user"); its status already separates the cases that matter, so that is what
+  // reaches the notification log (lib/provider-error.js).
+  if (!resp.ok) throw new Error(providerError.describe('telegram', resp.status, null, { phrases: TELEGRAM_PHRASES }));
 }
 
 async function sendPushover(appToken, userKey, title, text, severity) {
@@ -145,7 +170,17 @@ async function sendPushover(appToken, userKey, title, text, severity) {
       priority: severity >= 80 ? '1' : '0',
     }),
   });
-  if (!resp.ok) throw new Error(`pushover ${resp.status}: ${(await resp.text()).slice(0, 100)}`);
+  if (!resp.ok) {
+    // Pushover names the field it refused (`{"user":"invalid"}`), which is the
+    // one thing a 400 does not say: the app token or the person's user key.
+    let field = null;
+    try {
+      const b = JSON.parse(await resp.text());
+      field = Object.keys(b).find((k) => b[k] === 'invalid' && /^[a-z_]{1,32}$/.test(k)) || null;
+    } catch { /* the status is the reason */ }
+    throw new Error(providerError.describe('pushover', resp.status, null,
+      { code: field ? `${field}:invalid` : null, phrases: { 404: 'not found' } }));
+  }
 }
 
 /**

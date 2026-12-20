@@ -8,6 +8,9 @@
 const { getSetting, setSetting, getOrgSetting, setOrgSetting } = require('./db');
 const config = require('./config');
 const { encrypt, decrypt } = require('./util');
+const { safeFetch } = require('./lib/ssrf');
+const edition = require('./edition');
+const providerError = require('./lib/provider-error');
 
 const KEYS = { base: 'ai_base_url', model: 'ai_model', key: 'ai_api_key_enc' };
 
@@ -88,30 +91,83 @@ async function chatPlatform(messages, opts) {
   return callChat(cfg, messages, opts);
 }
 
-async function callChat(cfg, messages, { maxTokens = 512, temperature = 0, timeoutMs = 30000 } = {}) {
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const resp = await fetch(`${cfg.baseUrl}/chat/completions`, {
-      method: 'POST',
-      signal: ctl.signal,
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-      body: JSON.stringify({ model: cfg.model, messages, max_tokens: maxTokens, temperature }),
-    });
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(`LLM endpoint answered ${resp.status}: ${body.slice(0, 200)}`);
+/* ONE place the provider is called from, because the URL has two very different
+ * authors. The PLATFORM's base URL was typed by the operator and may point
+ * wherever the operator likes — a model on the internal network included. An
+ * ORG's base URL was typed by a tenant, and this server then fetches it and
+ * hands the answer back to that tenant's browser: a read primitive into the
+ * host's own network, which is a stronger position than the blind request
+ * `safeFetch` exists to stop. It went out through bare `fetch` until the 2026-12
+ * review.
+ *
+ * So an org-scoped URL goes through the guard — public addresses only, on the
+ * connection that was checked, and no redirects (a provider API has no reason
+ * to send one, and following it would carry the Authorization header along).
+ * On the community edition private space stays allowed: a self-hoster's model
+ * on the LAN is the normal case there, org scope is the only scope its UI
+ * offers, and the operator and the tenant are the same person.
+ *
+ * And an upstream error BODY is never quoted back (lib/provider-error.js). It
+ * used to be, 200 characters of it, for an org's own provider — "wrong key" and
+ * "wrong model" were told apart by exactly that text. The status tells them
+ * apart nearly as well, and the provider's machine code (`invalid_api_key`,
+ * `model_not_found`) does the rest without relaying prose from a host the
+ * tenant chose: an HTML error page, a quoted request, a masked key. The
+ * platform's provider gets the status phrase and NOT the code — its codes
+ * describe the platform's account. Neither is logged beyond status and code.
+ */
+async function providerPost(cfg, path, { headers, body, timeoutMs, label }) {
+  const url = `${cfg.baseUrl}${path}`;
+  let status;
+  let text;
+  if (cfg.source === 'org') {
+    let resp;
+    try {
+      resp = await safeFetch(url, {
+        method: 'POST', headers, body, timeoutMs, maxRedirects: 0,
+        maxBodyBytes: 1024 * 1024, allowPrivate: edition.isCommunity(),
+      });
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error(`${label} endpoint timed out after ${timeoutMs}ms`);
+      throw new Error(`${label} endpoint not reachable: ${String(e.code || e.message).slice(0, 120)}`);
     }
-    const data = await resp.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') throw new Error('LLM response carried no message content');
-    return content;
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error(`LLM endpoint timed out after ${timeoutMs}ms`);
-    throw e;
-  } finally {
-    clearTimeout(timer);
+    status = resp.status;
+    text = resp.text;
+  } else {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { method: 'POST', signal: ctl.signal, headers, body });
+      status = resp.status;
+      text = await resp.text().catch(() => '');
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error(`${label} endpoint timed out after ${timeoutMs}ms`);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  if (status < 200 || status >= 300) {
+    if (cfg.source !== 'org') console.error(providerError.logLine(`${label} provider`, status, text));
+    throw new Error(cfg.source === 'org'
+      ? providerError.describe(`${label} endpoint`, status, text)
+      : providerError.describe(`${label} provider`, status, text, { withCode: false }));
+  }
+  try { return JSON.parse(text); } catch { throw new Error(`${label} response was not JSON`); }
 }
 
-module.exports = { resolveConfig, resolvePlatform, statusFor, saveOrgConfig, savePlatformConfig, platformStatus, chat, chatPlatform };
+async function callChat(cfg, messages, { maxTokens = 512, temperature = 0, timeoutMs = 30000 } = {}) {
+  const data = await providerPost(cfg, '/chat/completions', {
+    label: 'LLM', timeoutMs,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+    body: JSON.stringify({ model: cfg.model, messages, max_tokens: maxTokens, temperature }),
+  });
+  const content = data?.choices?.[0]?.message?.content;
+  if (typeof content !== 'string') throw new Error('LLM response carried no message content');
+  return content;
+}
+
+module.exports = {
+  resolveConfig, resolvePlatform, statusFor, saveOrgConfig, savePlatformConfig, platformStatus, chat, chatPlatform,
+  providerPost,
+};

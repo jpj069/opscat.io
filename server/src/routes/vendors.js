@@ -5,7 +5,7 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const q = require('../db/shim');
-const { now, isStr, optStr, clampInt, httpError } = require('../util');
+const { now, isStr, optStr, clampInt, httpError, RateLimiter } = require('../util');
 const sec = require('../security');
 const vendorEngine = require('../engine/vendors');
 const { FEED_TYPES, detectFeed } = require('../engine/vendor-feeds');
@@ -84,6 +84,9 @@ router.post('/detect', sec.requireRole('lead'), async (req, res) => {
   }
 });
 
+const MAX_CUSTOM_VENDORS = 50;
+const pollLimiter = new RateLimiter({ perMinute: 20, burst: 20 });
+
 router.post('/', sec.requireRole('lead'), async (req, res) => {
   const b = req.body || {};
   let entry;
@@ -96,6 +99,16 @@ router.post('/', sec.requireRole('lead'), async (req, res) => {
     if (!FEED_TYPES.includes(b.feedType)) return httpError(res, 400, `feedType must be one of ${FEED_TYPES.join(', ')}`);
     if (!isStr(b.feedUrl, 500)) return httpError(res, 400, 'feedUrl required');
     if (!optStr(b.pageUrl, 500)) return httpError(res, 400, 'bad pageUrl');
+    // It is rendered as a link. `javascript:` is a URL too.
+    if (b.pageUrl && !/^https?:\/\//i.test(b.pageUrl)) return httpError(res, 400, 'pageUrl must be http(s)');
+    // Each custom vendor is a URL this server fetches every minute, for ever,
+    // from its own address. The catalog is bounded by being a catalog; this is
+    // the bound on what a tenant can add to it.
+    const custom = (await q.prepare("SELECT COUNT(*) c FROM vendors WHERE org_id = ? AND slug LIKE 'custom-%'")
+      .get(req.orgId)).c;
+    if (Number(custom) >= MAX_CUSTOM_VENDORS) {
+      return httpError(res, 400, `custom vendor limit reached (${MAX_CUSTOM_VENDORS}) — remove one first`);
+    }
     let parsed;
     try { parsed = new URL(b.feedUrl); } catch { return httpError(res, 400, 'invalid feedUrl'); }
     if (parsed.protocol !== 'https:') return httpError(res, 400, 'feedUrl must be https');
@@ -189,7 +202,14 @@ router.post('/subscribe-catalog', sec.requireRole('lead'), async (req, res) => {
   res.json({ added, total: before + added });
 });
 
+/* "Check now" has no role gate on purpose — anyone looking at a vendor may ask
+ * whether it is still down. What it needs instead is a ceiling: every call is an
+ * outbound request to somebody else's server from our address, and the only
+ * limit used to be the session's own 300 a minute. */
 router.post('/:id/poll', async (req, res) => {
+  if (!pollLimiter.allow(String(req.orgId))) {
+    return httpError(res, 429, 'too many manual checks — the vendor is polled automatically every minute');
+  }
   try {
     const v = await vendorEngine.pollNow(parseInt(req.params.id, 10), req.orgId);
     if (!v) return httpError(res, 404, 'vendor not found');

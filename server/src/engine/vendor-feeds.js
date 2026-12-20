@@ -4,7 +4,8 @@
 // components-table vocabulary (operational|degraded|partial|major|maintenance)
 // plus 'unknown'. Adapters return only *active* incidents — the poller marks
 // stored incidents resolved once they disappear from the feed.
-const { assertPublicHost } = require('./synthetics');
+const { assertPublicHost, request } = require('../lib/ssrf');
+const { withDeadline } = require('../lib/deadline');
 
 const FEED_TYPES = ['statuspage', 'instatus', 'slack', 'gcp', 'aws', 'heroku', 'statusio', 'rss'];
 
@@ -23,48 +24,57 @@ function decodeBody(buf) {
   return buf.toString('utf8');
 }
 
-// Fetch with SSRF guard on every hop; redirects are followed manually so a 3xx
-// into private address space is refused just like the initial URL.
-async function fetchFeed(feedType, feedUrl, cache = {}) {
-  let url = feedUrl;
+/* One guarded GET with the redirects followed by hand, so a 3xx into private
+ * space is refused like the URL that was typed.
+ *
+ * It goes through `lib/ssrf.js § request`, not `fetch`, for two reasons that
+ * were both live defects here. The body is read UP TO the cap and then the
+ * socket is dropped — it used to be buffered whole (`arrayBuffer()`) and the
+ * cap applied to the result, so a feed that streamed for the full timeout, or a
+ * few kilobytes of gzip that inflate to gigabytes, was held in memory in full,
+ * for every vendor on that URL, again on every poll. And the connection is made
+ * to the address that was checked.
+ *
+ * Returns the response with `finalUrl`; a 304 and every other status are the
+ * caller's to interpret.
+ */
+async function guardedGet(rawUrl, headers) {
+  let url = rawUrl;
   for (let hop = 0; ; hop++) {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:') throw new Error('feed url must be https');
     await assertPublicHost(parsed.hostname.replace(/^\[|\]$/g, ''));
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
     let resp;
     try {
-      const headers = { 'User-Agent': 'OpsCat-VendorMonitor/1.0', Accept: 'application/json, application/xml, text/xml, */*' };
-      if (cache.etag) headers['If-None-Match'] = cache.etag;
-      if (cache.lastModified) headers['If-Modified-Since'] = cache.lastModified;
-      resp = await fetch(url, { signal: ctrl.signal, redirect: 'manual', headers });
-      // 304 first — it sits inside the 3xx range but is a cache hit, not a redirect
-      if (resp.status === 304) {
-        await resp.arrayBuffer().catch(() => {});
-        return { notModified: true };
-      }
-      if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get('location');
-        await resp.arrayBuffer().catch(() => {});
-        if (!loc || hop >= MAX_REDIRECTS) throw new Error(`too many redirects (${resp.status})`);
-        url = new URL(loc, url).href;
-        continue;
-      }
-      if (resp.status !== 200) {
-        await resp.arrayBuffer().catch(() => {});
-        throw new Error(`feed returned HTTP ${resp.status}`);
-      }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > MAX_BODY_BYTES) throw new Error('feed body too large');
-      const body = decodeBody(buf);
-      return {
-        parsed: parse(feedType, body),
-        etag: resp.headers.get('etag') || null,
-        lastModified: resp.headers.get('last-modified') || null,
-      };
-    } finally { clearTimeout(timer); }
+      // One byte past the cap is kept: that byte is how "too large" is told
+      // from "exactly the cap".
+      resp = await request(url, { headers, timeoutMs: FETCH_TIMEOUT_MS, maxBodyBytes: MAX_BODY_BYTES + 1 });
+    } catch (e) {
+      throw new Error(e.name === 'AbortError' ? 'feed timed out' : String(e.code || e.message));
+    }
+    if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
+      const loc = resp.headers.location;
+      if (!loc || hop >= MAX_REDIRECTS) throw new Error(`too many redirects (${resp.status})`);
+      url = new URL(loc, url).href;
+      continue;
+    }
+    if (resp.body.length > MAX_BODY_BYTES) throw new Error('feed body too large');
+    return { ...resp, body: resp.body, finalUrl: url };
   }
+}
+
+async function fetchFeed(feedType, feedUrl, cache = {}) {
+  const headers = { 'User-Agent': 'OpsCat-VendorMonitor/1.0', Accept: 'application/json, application/xml, text/xml, */*' };
+  if (cache.etag) headers['If-None-Match'] = cache.etag;
+  if (cache.lastModified) headers['If-Modified-Since'] = cache.lastModified;
+  const resp = await guardedGet(feedUrl, headers);
+  if (resp.status === 304) return { notModified: true };
+  if (resp.status !== 200) throw new Error(`feed returned HTTP ${resp.status}`);
+  return {
+    parsed: parse(feedType, decodeBody(resp.body)),
+    etag: resp.headers.etag || null,
+    lastModified: resp.headers['last-modified'] || null,
+  };
 }
 
 // ---- normalization helpers ---------------------------------------------------
@@ -269,27 +279,126 @@ function parseStatusio(body) {
 const RSS_RESOLVED_RE = /resolved|completed|restored|behoben|abgeschlossen/i;
 const RSS_ACTIVE_WINDOW_MS = 24 * 3600 * 1000;
 
-function xmlText(block, tag) {
-  const m = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i').exec(block);
-  if (!m) return null;
-  return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, '')
+/* The RSS/Atom reader is written with `indexOf`, and that is the fix, not a
+ * style. It used to be four regular expressions over a body of up to 2 MB that
+ * a tenant's own server sends — `<(item|entry)[\s>][\s\S]*?<\/\1>`, a lazy
+ * `<tag[^>]*>…</tag>`, a CDATA replace and `<[^>]+>` to strip markup — and each
+ * of them is QUADRATIC on input built for it (a megabyte of `<` with no `>`).
+ * Measured before the rewrite: 50 KB took 0.9 s, 100 KB 5.1 s, 200 KB 17 s, all
+ * of it synchronous, on the one thread, repeated on every poll of that vendor.
+ *
+ * Every scan below moves forward and never revisits a character, and every
+ * piece is cut to a size before anything looks inside it. `parse()` also runs
+ * under a deadline, for whatever this comment did not think of.
+ */
+const RSS_MAX_BODY = 512 * 1024;   // newest items come first; 30 are read
+const RSS_MAX_BLOCK = 64 * 1024;
+const RSS_MAX_FIELD = 4096;
+
+// The text of the first <tag …>…</tag> in `block` (`lower` is its lower-cased twin).
+function xmlRaw(block, lower, tag) {
+  let from = 0;
+  for (;;) {
+    const open = lower.indexOf(`<${tag}`, from);
+    if (open < 0) return null;
+    const after = lower.charCodeAt(open + tag.length + 1);
+    // `<link` must not match `<linkage`: the name ends at whitespace, `>` or `/`.
+    if (!(after === 62 || after === 47 || after === 32 || after === 9 || after === 10 || after === 13)) {
+      from = open + 1;
+      continue;
+    }
+    const openEnd = lower.indexOf('>', open);
+    if (openEnd < 0) return null;
+    const close = lower.indexOf(`</${tag}>`, openEnd);
+    if (close < 0) return null;
+    return block.slice(openEnd + 1, Math.min(close, openEnd + 1 + RSS_MAX_FIELD));
+  }
+}
+
+// Drop CDATA wrappers (keeping their content), then every tag.
+function stripMarkup(s) {
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const lt = s.indexOf('<', i);
+    if (lt < 0) { out += s.slice(i); break; }
+    out += s.slice(i, lt);
+    if (s.startsWith('<![CDATA[', lt)) {
+      const end = s.indexOf(']]>', lt);
+      if (end < 0) { out += s.slice(lt + 9); break; }
+      out += stripMarkup(s.slice(lt + 9, end).replace(/<!\[CDATA\[/g, ''));
+      i = end + 3;
+      continue;
+    }
+    const gt = s.indexOf('>', lt);
+    if (gt < 0) { out += s.slice(lt); break; }   // a lone `<` is text
+    i = gt + 1;
+  }
+  return out;
+}
+
+function xmlText(block, tag, lower = block.toLowerCase()) {
+  const raw = xmlRaw(block, lower, tag);
+  if (raw === null) return null;
+  return stripMarkup(raw)
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .replace(/&amp;/g, '&').trim();
 }
 
-function parseRss(body) {
-  if (!/<(rss|feed)[\s>]/i.test(body)) throw new Error('not an rss/atom feed');
+// Each `<link …>` tag's own text, at most `max` of them. Linear in `s`.
+function linkTags(s, lower, max) {
+  const tags = [];
+  let from = 0;
+  while (tags.length < max) {
+    const open = lower.indexOf('<link', from);
+    if (open < 0) break;
+    const end = lower.indexOf('>', open);
+    if (end < 0) break;
+    tags.push(s.slice(open, Math.min(end + 1, open + 2048)));
+    from = end + 1;
+  }
+  return tags;
+}
+const attr = (tagText, name) => {
+  const m = new RegExp(`\\s${name}="([^"]{1,2000})"`, 'i').exec(tagText);
+  return m ? m[1] : null;
+};
+
+function rssBlocks(body, lower) {
+  const blocks = [];
+  let from = 0;
+  while (blocks.length < 30) {
+    const item = lower.indexOf('<item', from);
+    const entry = lower.indexOf('<entry', from);
+    const open = item < 0 ? entry : entry < 0 ? item : Math.min(item, entry);
+    if (open < 0) break;
+    const name = open === item ? 'item' : 'entry';
+    const after = lower.charCodeAt(open + name.length + 1);
+    if (!(after === 62 || after === 32 || after === 9 || after === 10 || after === 13)) { from = open + 1; continue; }
+    const close = lower.indexOf(`</${name}>`, open);
+    if (close < 0) break;
+    blocks.push(body.slice(open, Math.min(close, open + RSS_MAX_BLOCK)));
+    from = close + name.length + 3;
+  }
+  return blocks;
+}
+
+function parseRss(fullBody) {
+  const body = fullBody.length > RSS_MAX_BODY ? fullBody.slice(0, RSS_MAX_BODY) : fullBody;
+  const lowerBody = body.toLowerCase();
+  if (!/<(rss|feed)[\s>]/.test(lowerBody)) throw new Error('not an rss/atom feed');
   const incidents = [];
-  const blocks = body.match(/<(item|entry)[\s>][\s\S]*?<\/\1>/gi) || [];
-  for (const block of blocks.slice(0, 30)) {
-    const title = xmlText(block, 'title') || 'incident';
-    const guid = xmlText(block, 'guid') || xmlText(block, 'id');
-    const linkTag = /<link[^>]*href="([^"]+)"/i.exec(block);
-    const link = (linkTag && linkTag[1]) || xmlText(block, 'link');
-    const dateStr = xmlText(block, 'pubDate') || xmlText(block, 'updated') || xmlText(block, 'published');
+  for (const block of rssBlocks(body, lowerBody)) {
+    const lower = block.toLowerCase();
+    const title = xmlText(block, 'title', lower) || 'incident';
+    const guid = xmlText(block, 'guid', lower) || xmlText(block, 'id', lower);
+    const href = linkTags(block, lower, 10).map((t) => attr(t, 'href')).find(Boolean);
+    const link = href || xmlText(block, 'link', lower);
+    const dateStr = xmlText(block, 'pubdate', lower) || xmlText(block, 'updated', lower)
+      || xmlText(block, 'published', lower);
     const ts = dateStr ? ms(dateStr) : null;
     if (!ts || Date.now() - ts > RSS_ACTIVE_WINDOW_MS) continue;
-    if (RSS_RESOLVED_RE.test(title)) continue;
+    if (RSS_RESOLVED_RE.test(title.slice(0, 300))) continue;
     incidents.push({
       remoteId: String(guid || link || title).slice(0, 300),
       title: title.slice(0, 300), status: 'active', impact: 'unknown',
@@ -301,10 +410,39 @@ function parseRss(body) {
 
 const PARSERS = { statuspage: parseStatuspage, instatus: parseInstatus, slack: parseSlack, gcp: parseGcp, aws: parseAws, heroku: parseHeroku, statusio: parseStatusio, rss: parseRss };
 
+// What a parse may cost. A 2 MB Statuspage summary is ~15 ms of JSON.parse; this
+// is the bound for a body somebody built to be slow (lib/deadline.js).
+const PARSE_BUDGET_MS = 1000;
+
+/* An incident's link ends up in an `href` in the console and on the public
+ * grid, and it comes from a third party's feed — or from a "feed" a tenant
+ * hosts. Only a web address is one. The CSP would stop a `javascript:` URL
+ * from running today; this is what makes that a second line rather than the
+ * only one. */
+const webUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u) ? u.slice(0, 2000) : null);
+
 function parse(feedType, body) {
   const parser = PARSERS[feedType];
   if (!parser) throw new Error(`unknown feed type ${feedType}`);
-  return parser(body);
+  let run;
+  try {
+    run = withDeadline(() => parser(body), PARSE_BUDGET_MS);
+  } catch (e) {
+    // V8's JSON.parse error quotes the input ("Unexpected token '<', \"<html><bod\"…"),
+    // and this message lands in the vendor's error column and the detect answer —
+    // a few characters of a page the tenant pointed us at, which is still a relay
+    // of a body (lib/provider-error.js). Our own parser errors are fixed strings.
+    if (e && e.name === 'SyntaxError') throw new Error('feed is not valid JSON');
+    throw e;
+  }
+  if (!run.ok) throw new Error('feed took too long to parse');
+  const out = run.value;
+  for (const inc of out.incidents || []) {
+    inc.url = webUrl(inc.url);
+    if (inc.remoteId != null) inc.remoteId = String(inc.remoteId).slice(0, 300);
+    if (inc.title != null) inc.title = String(inc.title).slice(0, 300);
+  }
+  return out;
 }
 
 // ---- auto-detection -----------------------------------------------------------
@@ -314,28 +452,8 @@ function parse(feedType, body) {
 // POST /api/vendors/detect and by catalog-discovery tooling.
 
 async function fetchRaw(rawUrl, accept = '*/*') {
-  let url = rawUrl;
-  for (let hop = 0; ; hop++) {
-    const parsed = new URL(url);
-    if (parsed.protocol !== 'https:') throw new Error('url must be https');
-    await assertPublicHost(parsed.hostname.replace(/^\[|\]$/g, ''));
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-    try {
-      const resp = await fetch(url, { signal: ctrl.signal, redirect: 'manual',
-        headers: { 'User-Agent': 'OpsCat-VendorMonitor/1.0', Accept: accept } });
-      if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get('location');
-        await resp.arrayBuffer().catch(() => {});
-        if (!loc || hop >= MAX_REDIRECTS) throw new Error(`too many redirects (${resp.status})`);
-        url = new URL(loc, url).href;
-        continue;
-      }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > MAX_BODY_BYTES) throw new Error('body too large');
-      return { finalUrl: url, status: resp.status, body: decodeBody(buf) };
-    } finally { clearTimeout(timer); }
-  }
+  const resp = await guardedGet(rawUrl, { 'User-Agent': 'OpsCat-VendorMonitor/1.0', Accept: accept });
+  return { finalUrl: resp.finalUrl, status: resp.status, body: decodeBody(resp.body) };
 }
 
 function pageName(feedType, body) {
@@ -388,9 +506,13 @@ async function detectFeed(pageUrl) {
   // RSS/Atom fallback: <link rel="alternate"> from the page, then /history.rss
   const candidates = [];
   if (page.status === 200) {
-    const link = /<link[^>]+type="application\/(?:rss|atom)\+xml"[^>]*href="([^"]+)"/i.exec(page.body)
-      || /<link[^>]*href="([^"]+)"[^>]+type="application\/(?:rss|atom)\+xml"/i.exec(page.body);
-    if (link) candidates.push(new URL(link[1], page.finalUrl).href);
+    // Tag by tag, not one regex over the page: `<link[^>]+type=…` is quadratic
+    // on a page of `<link` with no `>` (see the RSS reader above).
+    const head = page.body.slice(0, RSS_MAX_BODY);
+    const alt = linkTags(head, head.toLowerCase(), 200)
+      .find((t) => /application\/(?:rss|atom)\+xml/i.test(attr(t, 'type') || ''));
+    const href = alt && attr(alt, 'href');
+    if (href) { try { candidates.push(new URL(href, page.finalUrl).href); } catch { /* not a URL */ } }
   }
   candidates.push(`${origin}/history.rss`);
   for (const feedUrl of candidates) {

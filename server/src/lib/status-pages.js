@@ -15,6 +15,7 @@
 // restore it on the way back up.
 const crypto = require('crypto');
 const store = require('../db/shim');
+const { orgUsableSql } = require('./org-state');
 const { now, DEFAULT_ORG_ID } = require('../util');
 const config = require('../config');
 const plans = require('../plans');
@@ -23,7 +24,15 @@ const q = {
   byId: store.prepare('SELECT * FROM status_pages WHERE id = ?'),
   byIdOrg: store.prepare('SELECT * FROM status_pages WHERE id = ? AND org_id = ?'),
   bySlug: store.prepare('SELECT * FROM status_pages WHERE slug = ?'),
-  byDomain: store.prepare('SELECT * FROM status_pages WHERE domain = ? AND domain_verified_at IS NOT NULL'),
+  // The two PUBLIC lookups join the organization (lib/org-state.js): a page of
+  // an organization that is suspended or still pending resolves to nothing —
+  // no page, no subscribe form, no report button, and no certificate for its
+  // domain. `bySlug` above stays unfiltered on purpose: it answers "is this
+  // slug taken?", and a suspended organization still owns its slug.
+  bySlugPublic: store.prepare(`SELECT p.* FROM status_pages p JOIN organizations o ON o.id = p.org_id
+    WHERE p.slug = ? AND ${orgUsableSql('o')}`),
+  byDomain: store.prepare(`SELECT p.* FROM status_pages p JOIN organizations o ON o.id = p.org_id
+    WHERE p.domain = ? AND p.domain_verified_at IS NOT NULL AND ${orgUsableSql('o')}`),
   defaultOf: store.prepare('SELECT * FROM status_pages WHERE org_id = ? AND is_default = 1'),
   listOf: store.prepare('SELECT * FROM status_pages WHERE org_id = ? ORDER BY is_default DESC, name, id'),
   countOf: store.prepare('SELECT COUNT(*) c FROM status_pages WHERE org_id = ?'),
@@ -91,6 +100,8 @@ async function pageByDomain(host) {
 }
 
 const pageBySlug = async (slug) => (await q.bySlug.get(String(slug || '').toLowerCase())) || null;
+// What a VISITOR's URL resolves to — see `bySlugPublic`.
+const publicPageBySlug = async (slug) => (await q.bySlugPublic.get(String(slug || '').toLowerCase())) || null;
 
 // True when the request arrived on the configured status host (status.<domain>).
 const onStatusHost = (req) =>
@@ -101,7 +112,7 @@ const onStatusHost = (req) =>
 async function resolvePage(req, slug) {
   const byDomain = await pageByDomain(req.hostname || req.headers.host);
   if (byDomain) return byDomain;
-  if (slug) return pageBySlug(slug);
+  if (slug) return publicPageBySlug(slug);
   const org = await store.prepare('SELECT id FROM organizations WHERE id = ?').get(DEFAULT_ORG_ID);
   return org ? defaultPage(org.id) : null;
 }
@@ -222,7 +233,7 @@ const customCss = async (page) => ((await hasFeature(page.org_id, 'status_css'))
 module.exports = {
   q,
   planOf, hasFeature,
-  pageById, defaultPage, listPages, pageCount, pageBySlug, pageByDomain, resolvePage,
+  pageById, defaultPage, listPages, pageCount, pageBySlug, publicPageBySlug, pageByDomain, resolvePage,
   normalizeHost, onOwnDomain, onStatusHost, basePath, absoluteUrl,
   published, canView, rememberAccess, newAccessToken, readCookie,
   componentIdsFor, pagesForIncidentComponents,

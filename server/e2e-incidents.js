@@ -27,7 +27,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 
-const { chk, until, report, onExit, die } = require('./e2e-lib').harness();
+const { chk, until, untilAsync, report, onExit, die } = require('./e2e-lib').harness();
 
 // Environment BEFORE any src/ require — db.js and config.js are singletons.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'opscat-incidents-'));
@@ -272,6 +272,26 @@ async function main() {
     && unas.j.updates.some((u) => u.message === 'Unassigned.'), JSON.stringify(unas.j.updates));
   const badAs = await call(lead, 'PATCH', `/api/incidents/${inc1.id}`, { assigneeId: 99999 });
   chk('an assignee outside the org is refused', badAs.status === 400, String(badAs.status));
+  // The same rule on CREATE, which did not have it: the id of somebody in
+  // another organization became the assignee and their name was printed into
+  // this one's timeline.
+  const strangerOrg = newId();
+  await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
+    VALUES (?, 'Elsewhere', 'elsewhere', 'free', 'active', ?)`).run(strangerOrg, now());
+  const stranger = await mkUser('stranger@elsewhere.test', 'admin', strangerOrg);
+  const incCount = async () => Number((await q.prepare('SELECT COUNT(*) c FROM incidents').get()).c);
+  const beforeStranger = await incCount();
+  const strangerInc = await call(lead, 'POST', '/api/incidents', { title: 'With a stranger', severity: 50, assigneeId: stranger.id });
+  chk('declaring an incident with an assignee from another organization is refused',
+    strangerInc.status === 400 && /member of this organization/.test(strangerInc.j?.error || ''),
+    `${strangerInc.status} ${JSON.stringify(strangerInc.j)}`);
+  chk('…and no incident was written', (await incCount()) === beforeStranger);
+  const viaLib = await require('./src/lib/incidents').create(DEFAULT_ORG_ID, analystU.id,
+    { title: 'Past the route', severity: 40, components: [], assigneeId: stranger.id });
+  chk('…past the route (MCP, promote) the stranger is dropped rather than assigned',
+    viaLib.assignee_id === null, JSON.stringify(viaLib.assignee_id));
+  await q.prepare('DELETE FROM incidents WHERE id = ?').run(viaLib.id);
+
   const roAs = await call(analyst, 'PATCH', `/api/incidents/${inc1.id}`, { assigneeId: analystU.id });
   chk('an analyst cannot mutate incidents', roAs.status === 403, String(roAs.status));
 
@@ -317,6 +337,16 @@ async function main() {
   const roProm = await call(analyst, 'POST', `/api/cases/${kase.id}/promote`, {});
   chk('an analyst cannot promote', roProm.status === 403, String(roProm.status));
 
+  // Promote takes an assignee too, and it is the same door: somebody from
+  // another organization must not become the owner of this one's incident.
+  const incBefore = Number((await q.prepare('SELECT COUNT(*) AS n FROM incidents').get()).n);
+  const strProm = await call(lead, 'POST', `/api/cases/${kase.id}/promote`, { assigneeId: stranger.id });
+  chk('promoting with an assignee from another organization is refused',
+    strProm.status === 400 && /member of this organization/.test(strProm.j?.error || ''),
+    `${strProm.status} ${JSON.stringify(strProm.j)}`);
+  chk('…and the refused promote wrote no incident',
+    Number((await q.prepare('SELECT COUNT(*) AS n FROM incidents').get()).n) === incBefore);
+
   const prom = await call(lead, 'POST', `/api/cases/${kase.id}/promote`, {});
   chk('promote answers 200', prom.status === 200 && prom.j.already === false, JSON.stringify(prom.j));
   const pInc = prom.j.incident;
@@ -350,6 +380,41 @@ async function main() {
 
   // ── wrap up ───────────────────────────────────────────────────────────────
   stub.close();
+
+  // ── the automation `assign_case` action: same rule, third door ────────────
+  // It took any existing user id. A rule could name somebody in ANOTHER
+  // organization and every matching case was handed to them.
+  const autoBody = (userId) => ({ name: 'assign strangers', trigger: { event: 'auto_stranger', severityMin: 0 },
+    actions: [{ type: 'assign_case', userId }] });
+  const autoCount = async () => Number((await q.prepare('SELECT COUNT(*) AS n FROM automations WHERE org_id = ?').get(DEFAULT_ORG_ID)).n);
+  const autosBefore = await autoCount();
+  const autoStr = await call(lead, 'POST', '/api/admin/automations', autoBody(stranger.id));
+  chk('an automation that assigns cases to somebody in another organization is refused',
+    autoStr.status === 400 && /member of this organization/.test(autoStr.j?.error || ''), `${autoStr.status} ${JSON.stringify(autoStr.j)}`);
+  chk('…and no automation was written', await autoCount() === autosBefore);
+  const autoOk = await call(lead, 'POST', '/api/admin/automations', autoBody(analystU.id));
+  chk('one that names a member is accepted', autoOk.status === 200 && !!autoOk.j.id, JSON.stringify(autoOk.j));
+  const autoPatch = await call(lead, 'PATCH', `/api/admin/automations/${autoOk.j.id}`, autoBody(stranger.id));
+  chk('editing it to name the stranger is refused, and the stored action is unchanged',
+    autoPatch.status === 400
+    && JSON.parse((await q.prepare('SELECT actions_json FROM automations WHERE id = ?').get(autoOk.j.id)).actions_json)[0].userId === analystU.id,
+    `${autoPatch.status} ${JSON.stringify(autoPatch.j)}`);
+  // Past the route: a row written before the check existed (or by another
+  // writer) must not act either. The engine is asked directly.
+  await q.prepare('UPDATE automations SET actions_json = ? WHERE id = ?')
+    .run(JSON.stringify([{ type: 'assign_case', userId: stranger.id }]), autoOk.j.id);
+  require('./src/engine/automations').invalidate(DEFAULT_ORG_ID);
+  await pipeline.ingestEvent({ name: 'auto_stranger', device: 'edge-77', severity: 90, description: 'x' },
+    'e2e', false, DEFAULT_ORG_ID);
+  const autoRun = () => q.prepare(`SELECT detail FROM audit_log WHERE org_id = ? AND action = 'automation_run'
+    AND detail LIKE '[assign strangers]%' ORDER BY ts DESC LIMIT 1`).get(DEFAULT_ORG_ID);
+  await untilAsync(async () => !!(await autoRun()));
+  const strCase = await q.prepare(`SELECT c.assigned_user_id FROM cases c JOIN events e ON e.id = c.event_id
+    WHERE e.org_id = ? AND e.name = 'auto_stranger'`).get(DEFAULT_ORG_ID);
+  chk('a stored action naming a stranger assigns the case to nobody, and the run says why',
+    !!strCase && strCase.assigned_user_id !== stranger.id && /unknown user/.test((await autoRun())?.detail || ''),
+    `${JSON.stringify(strCase)} / ${JSON.stringify(await autoRun())}`);
+
   report();
 }
 

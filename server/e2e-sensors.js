@@ -971,8 +971,430 @@ async function main() {
       (await resultsOf(remoteOnly.id)) === 0);
   } finally { synth.RUNNERS.http = realHttp; }
 
+  await managedPublicOnly({ ACME, su, lead, credId, mgId, mgKey, locId, probeKey });
 
   report();
+}
+
+/* ── 17. a MANAGED Sensor Agent probes the public internet only ────────────────
+ *
+ * A managed node is OURS — it runs in OpsCat's cloud account and serves every
+ * tenant who booked its location. Pointed at 169.254.169.254, the VPC's 10/8 or
+ * its own loopback, a tenant's check was a request-forgery primitive into that
+ * account, and the result row (status, latency, answers) the channel the answer
+ * left through. The server refused private targets for its OWN prober; the
+ * remote agent had no such rule.
+ *
+ * Three layers, each asserted on its own:
+ *   a) the AGENT (0.8.0) refuses them when it is managed — the only layer that
+ *      can judge a NAME, because only the box knows what the name resolves to
+ *      there. Driven as the REAL binary in a child process against a control
+ *      plane this harness hosts, with a preload that answers DNS for a handful
+ *      of test names (the agent file itself is unmodified);
+ *   b) the SERVER never hands a managed node a literal private target, records
+ *      why, and drops a result for one that an older agent still reports;
+ *   c) the ROUTE refuses pinning such a check to a managed location.
+ *
+ * Every refusal is asserted with its ABSENCE half: the loopback stub counted no
+ * request, no connection, no datagram. "It said refused" is also what a guard
+ * that fires after the connection would say.
+ *
+ * NOT covered, stated plainly: a redirect from a PUBLIC host into private space
+ * on a managed node. A public host cannot be built hermetically. What is
+ * asserted instead is that the agent follows NO redirect at all (tenant run, a
+ * 302 between two stubs — the second never hears from it), which is what makes
+ * the managed case safe: there is no second hop to refuse. ping and traceroute
+ * are not installed everywhere this runs, so for icmp/traceroute only the
+ * refusal is asserted — it happens before either program would start. */
+async function managedPublicOnly({ ACME, su, lead, credId, mgId, mgKey, locId, probeKey }) {
+  const http = require('http');
+  const net = require('net');
+  const dgram = require('dgram');
+  const { spawn } = require('child_process');
+  const ssrf = require('./src/lib/ssrf');
+  const AGENT = path.join(__dirname, '..', 'agent', 'opscat-agent.js');
+  const agentSrc = fs.readFileSync(AGENT, 'utf8');
+  const agentMod = require(AGENT);
+  const PRIVATE_REFUSED = (/const PRIVATE_REFUSED = '([^']+)'/.exec(agentSrc) || [])[1];
+  const RESOLVER_REFUSED = (/const RESOLVER_REFUSED = '([^']+)'/.exec(agentSrc) || [])[1];
+
+  // ── 17a. the agent's copy of the address rule is the server's ──────────────
+  // The agent is downloaded on its own and cannot require lib/ssrf.js, so the
+  // rule exists twice. Two copies drift; this is what notices.
+  const corpus = ['127.0.0.1', '127.255.1.2', '10.0.0.5', '10.255.255.255', '172.16.0.1', '172.31.9.9',
+    '172.32.0.1', '192.168.1.1', '169.254.169.254', '169.254.169.253', '100.64.0.1', '100.127.255.254',
+    '0.0.0.0', '198.18.0.1', '224.0.0.1', '255.255.255.255', '192.0.0.8', '192.88.99.1',
+    '8.8.8.8', '1.1.1.1', '192.0.2.10', '203.0.113.7', '93.184.216.34',
+    '::', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:8.8.8.8', '64:ff9b::a00:1', '64:ff9b::808:808',
+    '2002:a00:1::', '2002:808:808::', 'fe80::1', 'fe80::1%eth0', 'fc00::1', 'fd12:3456::1', 'ff02::1',
+    '2001::1', '2001:db8::1', '2606:4700:4700::1111', '2a00:1450:4001::200e', 'not-an-ip', '', '1.2.3'];
+  const drift = corpus.filter((ip) => agentMod.isPrivateAddress(ip) !== ssrf.isPrivateAddress(ip));
+  chk('the agent judges every address exactly as the server does', drift.length === 0, drift.join(' '));
+  chk('…and the table is not one-sided (both answers occur)',
+    corpus.some((ip) => agentMod.isPrivateAddress(ip)) && corpus.some((ip) => !agentMod.isPrivateAddress(ip)));
+  chk('the agent states its refusal reason in words', !!PRIVATE_REFUSED && /managed sensor/.test(PRIVATE_REFUSED));
+
+  // ── 17b. cloud-init: who is told, and that the new binary can ever land ────
+  const render = (opts) => {
+    try { return providers.renderCloudInit(opts); } catch (e) { return `RENDER THREW: ${e.message}`; }
+  };
+  const ciManaged = render({ opscatUrl: 'https://opscat.io', probeKey: SKEY, publicOnly: true });
+  const ciByo = render({ opscatUrl: 'https://opscat.io', probeKey: SKEY });
+  chk('a managed node\'s environment says public targets only',
+    ciManaged.includes('\n      OPSCAT_PROBE_PUBLIC_ONLY=1\n'));
+  chk('…a BYO node\'s does not — probing its own network is the customer\'s business',
+    !ciByo.includes('OPSCAT_PROBE_PUBLIC_ONLY'));
+  chk('…and only a literal true turns it on', !render({ opscatUrl: 'https://opscat.io', probeKey: SKEY,
+    publicOnly: '1' }).includes('OPSCAT_PROBE_PUBLIC_ONLY'));
+  /* Self-update rewrites the agent's own file. Under ProtectSystem=strict, as
+   * the `opscat` user, in a root-owned directory, that write cannot succeed —
+   * so every node kept the binary it booted with, and this fix would never have
+   * reached one by itself. Both halves are needed: the mount AND the owner. */
+  chk('the unit may write the agent\'s own directory (self-update)',
+    /ProtectSystem=strict\n\s+ReadWritePaths=\/opt\/opscat-agent\n/.test(ciByo));
+  chk('…and the agent user owns it', /chown -R opscat:opscat \/opt\/opscat-agent\n/.test(ciByo));
+  chk('…after the download, not before it',
+    ciByo.indexOf('chown -R opscat') > ciByo.indexOf('-o /opt/opscat-agent/opscat-agent.js'));
+
+  cloud.created.length = 0; cloud.ssh.length = 0; cloud.seq.length = 0;
+  const pcred = (await q.prepare("SELECT id FROM cloud_credentials WHERE org_id IS NULL AND provider = 'aws'").get());
+  const mProv = await call(su, 'POST', '/api/superadmin/managed-locations',
+    { city: 'Zurich', cc: 'CH', region: 'Europe', provider: 'aws',
+      providerRegion: 'eu-central-2', credentialId: pcred && pcred.id });
+  chk('a managed node provisions', mProv.status === 200, JSON.stringify(mProv.j));
+  chk('…and boots knowing it is public-only',
+    !!cloud.created[0] && cloud.created[0].userData.includes('OPSCAT_PROBE_PUBLIC_ONLY=1'));
+  cloud.created.length = 0;
+  const bProv = await call(lead, 'POST', '/api/synthetics/locations/provision',
+    { provider: 'aws', region: 'us-east-2', credentialId: credId });
+  chk('a tenant\'s BYO node provisions', bProv.status === 200, JSON.stringify(bProv.j));
+  chk('…and boots WITHOUT the rule',
+    !!cloud.created[0] && !cloud.created[0].userData.includes('OPSCAT_PROBE_PUBLIC_ONLY'));
+
+  // ── 17c. the route: a private literal cannot be pinned to a managed location
+  const countChecks = async (t) => Number((await q.prepare(
+    'SELECT COUNT(*) c FROM synthetic_checks WHERE target = ?').get(t)).c);
+  const pinsOf = async (id) => (await q.prepare(
+    'SELECT location_id FROM check_locations WHERE check_id = ? ORDER BY location_id').all(id))
+    .map((r) => Number(r.location_id));
+
+  const refusedCreate = await call(lead, 'POST', '/api/synthetics/checks',
+    { type: 'http', target: 'http://169.254.169.254/latest/meta-data/', locationIds: [mgId] });
+  chk('pinning a metadata-service check to a managed location is a 400', refusedCreate.status === 400,
+    JSON.stringify(refusedCreate.j));
+  chk('…that says why', /managed Sensor Agent/.test(String(refusedCreate.j && refusedCreate.j.error)));
+  chk('…and wrote no check', (await countChecks('http://169.254.169.254/latest/meta-data/')) === 0);
+  const sneaky = [
+    ['icmp', '2130706433'],                   // 127.0.0.1 to ping and to the socket
+    ['tcp', '[::ffff:a00:5]:22'],             // 10.0.0.5 in an IPv6 costume
+    ['dns', 'acme.test @ 10.0.0.2'],          // the VPC resolver
+  ];
+  for (const [type, target] of sneaky) {
+    // eslint-disable-next-line no-await-in-loop
+    const r = await call(lead, 'POST', '/api/synthetics/checks', { type, target, locationIds: [mgId] });
+    // eslint-disable-next-line no-await-in-loop
+    chk(`…as is ${type} ${target}`, r.status === 400 && (await countChecks(target)) === 0, `${r.status}`);
+  }
+  const ownPriv = await call(lead, 'POST', '/api/synthetics/checks',
+    { type: 'tcp', target: '10.0.0.5:5432', locationIds: [locId] });
+  chk('the same private target on the org\'s OWN sensor is fine — that is what it is for',
+    ownPriv.status === 200, JSON.stringify(ownPriv.j));
+  const allPriv = await call(lead, 'POST', '/api/synthetics/checks',
+    { type: 'tcp', target: '10.0.0.6:5432', locationIds: [] });
+  chk('"all agents" with a private target is accepted', allPriv.status === 200, JSON.stringify(allPriv.j));
+  const allPins = allPriv.j ? await pinsOf(allPriv.j.id) : [];
+  chk('…and means the org\'s own agents', allPins.includes(Number(locId)), JSON.stringify(allPins));
+  chk('…but no managed one', !allPins.includes(mgId)
+    && (await q.prepare(`SELECT COUNT(*) c FROM check_locations cl JOIN synthetic_locations l ON l.id = cl.location_id
+      WHERE cl.check_id = ? AND l.kind = 'managed'`).get(allPriv.j && allPriv.j.id)).c === 0, JSON.stringify(allPins));
+  // The MCP tool is the other door a check comes in through. It used to write
+  // NO location rows — "anywhere" to the scheduler, i.e. every booked managed
+  // node — so the route's rule above was simply not asked there.
+  const mcpAdd = require('./src/mcp/tools').TOOLS.find((t) => t.name === 'opscat_add_check');
+  const mcpP = { orgId: ACME, org: { plan: 'enterprise' }, user: { id: null }, clientId: 'e2e' };
+  const mcpPriv = await mcpAdd.handler({ type: 'tcp', target: '10.0.0.7:5432' }, mcpP);
+  const mcpPrivId = mcpPriv.structuredContent && mcpPriv.structuredContent.id;
+  const mcpPrivPins = mcpPrivId ? await pinsOf(mcpPrivId) : [];
+  chk('a private check created over MCP runs on the org\'s own agents', mcpPrivPins.includes(Number(locId)),
+    JSON.stringify(mcpPrivPins));
+  chk('…and on no managed one', mcpPrivPins.length > 0 && !mcpPrivPins.includes(Number(mgId)), JSON.stringify(mcpPrivPins));
+  const mcpPub = await mcpAdd.handler({ type: 'http', target: 'status.example.com/health' }, mcpP);
+  const mcpPubId = mcpPub.structuredContent && mcpPub.structuredContent.id;
+  const mcpPubPins = mcpPubId ? await pinsOf(mcpPubId) : [];
+  chk('a public check created over MCP is written out as explicit rows, managed included',
+    mcpPubPins.includes(Number(locId)) && mcpPubPins.includes(Number(mgId)), JSON.stringify(mcpPubPins));
+  chk('…and its target is stored canonical, as the console stores it',
+    !!mcpPubId && /^https:\/\/status\.example\.com\/health$/.test((await q.prepare(
+      'SELECT target FROM synthetic_checks WHERE id = ?').get(mcpPubId)).target));
+  const pubOnMg = await call(lead, 'POST', '/api/synthetics/checks',
+    { type: 'tcp', target: 'public.example:443', locationIds: [mgId] });
+  chk('a public target on a managed location is untouched', pubOnMg.status === 200);
+
+  const toPriv = await call(lead, 'PATCH', `/api/synthetics/checks/${pubOnMg.j.id}`, { target: '10.9.8.7:443' });
+  chk('an EDIT that makes a managed check private is refused', toPriv.status === 400, JSON.stringify(toPriv.j));
+  chk('…and the target stayed what it was', (await q.prepare(
+    'SELECT target FROM synthetic_checks WHERE id = ?').get(pubOnMg.j.id)).target === 'public.example:443');
+  const addMg = await call(lead, 'PATCH', `/api/synthetics/checks/${ownPriv.j.id}`, { locationIds: [locId, mgId] });
+  chk('an EDIT that adds a managed location to a private check is refused', addMg.status === 400);
+  chk('…and the assignment stayed what it was',
+    JSON.stringify(await pinsOf(ownPriv.j.id)) === JSON.stringify([Number(locId)]));
+
+  // A row that predates the rule (or came in through a path that writes no
+  // location rows) — the work list and the report path have to hold on their own.
+  const legacyTarget = 'http://169.254.169.254/latest/meta-data/iam/';
+  const legacy = Number(await q.prepare(`INSERT INTO synthetic_checks
+      (org_id, type, target, interval_s, timeout_ms, enabled, created_at)
+    VALUES (?, 'http', ?, 60, 5000, 1, ?)`).insert(ACME, legacyTarget, now()));
+  await q.prepare('INSERT INTO check_locations (check_id, location_id) VALUES (?, ?)').run(legacy, mgId);
+  const disable = await call(lead, 'PATCH', `/api/synthetics/checks/${legacy}`, { enabled: false });
+  chk('an unrelated edit of such a row is NOT locked by the rule (it can still be switched off)',
+    disable.status === 200, JSON.stringify(disable.j));
+  await call(lead, 'PATCH', `/api/synthetics/checks/${legacy}`, { enabled: true });
+
+  // ── 17d. the work list a managed node is handed ────────────────────────────
+  const resultsFor = async (checkId, locationId) => (await q.prepare(`SELECT ok, meta FROM synthetic_results
+    WHERE check_id = ? AND location_id = ? ORDER BY ts`).all(checkId, locationId));
+  const mgPull = await fetch(`${BASE}/v1/synthetics/checks`, { headers: { Authorization: `Bearer ${mgKey}` } });
+  const mgList = await mgPull.json();
+  chk('a managed location\'s work list says public-only',
+    mgPull.headers.get('x-opscat-probe-scope') === 'public-only', String(mgPull.headers.get('x-opscat-probe-scope')));
+  chk('…and does not carry the legacy private check', Array.isArray(mgList) && !mgList.some((c) => c.id === legacy));
+  chk('…while a public check pinned there is still served', mgList.some((c) => c.id === pubOnMg.j.id));
+  const withheldRows = await resultsFor(legacy, mgId);
+  chk('the withheld check is recorded as FAILED on that location, so it does not just go quiet',
+    withheldRows.length === 1 && withheldRows[0].ok === 0, JSON.stringify(withheldRows));
+  chk('…with the reason', withheldRows.length === 1 && /private address/.test(String(withheldRows[0].meta)));
+  await fetch(`${BASE}/v1/synthetics/checks`, { headers: { Authorization: `Bearer ${mgKey}` } });
+  chk('…once per interval, not once per pull (a node pulls every 30 s)',
+    (await resultsFor(legacy, mgId)).length === 1);
+
+  const ownPull = await fetch(`${BASE}/v1/synthetics/checks`, { headers: { Authorization: `Bearer ${probeKey}` } });
+  const ownList = await ownPull.json();
+  chk('a tenant\'s OWN sensor is told nothing of the kind', ownPull.headers.get('x-opscat-probe-scope') === null);
+  chk('…and still gets its private check', ownList.some((c) => c.id === ownPriv.j.id));
+
+  // An agent older than 0.8.0 that cached the list before it changed: what it
+  // found is not recorded, because the result IS the channel.
+  const before = (await resultsFor(legacy, mgId)).length;
+  const rep = await fetch(`${BASE}/v1/synthetics/report`, {
+    method: 'POST', headers: { Authorization: `Bearer ${mgKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ results: [
+      { checkId: legacy, ok: true, latencyMs: 1.2, meta: { status: 200 } },
+      { checkId: pubOnMg.j.id, ok: true, latencyMs: 3.4, meta: {} },
+    ] }),
+  });
+  const repJ = await rep.json().catch(() => null);
+  chk('a managed node\'s result for a private target is dropped', !!repJ && repJ.accepted === 1, JSON.stringify(repJ));
+  chk('…and left no row (absence, not just the count)', (await resultsFor(legacy, mgId)).length === before);
+  chk('…while its result for a public check lands', (await resultsFor(pubOnMg.j.id, mgId)).length === 1);
+
+  // ── 17e. the agent itself, as a real process ──────────────────────────────
+  const hits = {};
+  const target = http.createServer((req, res) => {
+    hits[req.url] = (hits[req.url] || 0) + 1;
+    if (req.url === '/t-redirect') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${landing.address().port}/landing` }); res.end(); return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok');
+  });
+  const landing = http.createServer((req, res) => { hits[`landing${req.url}`] = (hits[`landing${req.url}`] || 0) + 1; res.end('x'); });
+  let tcpConns = 0;
+  const tcpStub = net.createServer((s) => { tcpConns += 1; s.destroy(); });
+  let udpPackets = 0;
+  const udpStub = dgram.createSocket('udp4');
+  udpStub.on('message', () => { udpPackets += 1; });
+  await Promise.all([
+    new Promise((r) => target.listen(0, '127.0.0.1', r)),
+    new Promise((r) => landing.listen(0, '127.0.0.1', r)),
+    new Promise((r) => tcpStub.listen(0, '127.0.0.1', r)),
+    new Promise((r) => udpStub.bind(0, '127.0.0.1', r)),
+  ]);
+  const HP = target.address().port;
+  const TP = tcpStub.address().port;
+  const UP = udpStub.address().port;
+
+  // DNS for the agent under test, answered by a preload: the agent file is run
+  // unmodified, and every lookup of a test name is LOGGED, so "one question per
+  // probe" is something this file can count.
+  const preload = path.join(tmp, 'e2e-dns-preload.js');
+  fs.writeFileSync(preload, `'use strict';
+const dns = require('dns');
+const fs = require('fs');
+const LOG = process.env.E2E_DNS_LOG;
+let rebinds = 0;
+function answer(name) {
+  if (name === 'rebind.e2e.test') return rebinds++ === 0 ? ['192.0.2.10'] : ['127.0.0.1'];
+  return { 'internal.e2e.test': ['127.0.0.1'], 'pub.e2e.test': ['192.0.2.10'],
+    'mixed.e2e.test': ['192.0.2.10', '127.0.0.1'] }[name];
+}
+const toList = (a) => a.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+const realLookup = dns.lookup;
+dns.lookup = function (name, options, cb) {
+  if (typeof options === 'function') { cb = options; options = {}; }
+  if (typeof options === 'number') options = { family: options };
+  const a = answer(name);
+  if (!a) return realLookup.call(dns, name, options, cb);
+  if (LOG) fs.appendFileSync(LOG, name + '\\n');
+  const list = toList(a);
+  process.nextTick(() => (options && options.all ? cb(null, list) : cb(null, list[0].address, list[0].family)));
+  return undefined;
+};
+const realP = dns.promises.lookup;
+dns.promises.lookup = async (name, options) => {
+  const a = answer(name);
+  if (!a) return realP.call(dns.promises, name, options);
+  if (LOG) fs.appendFileSync(LOG, name + '\\n');
+  const list = toList(a);
+  return options && options.all ? list : list[0];
+};
+// The box's own resolver, for the dns check type.
+const R = dns.promises.Resolver.prototype;
+const real4 = R.resolve4;
+R.resolve4 = function (name) {
+  if (name === 'internal.e2e.test') return Promise.resolve(['10.1.2.3']);
+  if (name === 'pub.e2e.test') return Promise.resolve(['192.0.2.10']);
+  return real4.apply(this, arguments);
+};
+`);
+
+  // One agent process against a control plane this harness hosts: the work list
+  // it serves (with or without the server's scope header), the reports it gets.
+  async function runAgent({ checks, env = {}, scope = null }) {
+    const reports = new Map();
+    const plane = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/v1/synthetics/checks') {
+        const h = { 'Content-Type': 'application/json' };
+        if (scope) h['X-OpsCat-Probe-Scope'] = scope;
+        res.writeHead(200, h); res.end(JSON.stringify(checks)); return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/synthetics/report') {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          try { for (const r of JSON.parse(body).results) reports.set(r.checkId, r); } catch { /* bad body */ }
+          res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"accepted":0}');
+        });
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => plane.listen(0, '127.0.0.1', r));
+    const dnsLog = path.join(tmp, `dns-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
+    const childEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('OPSCAT_')) childEnv[k] = v;
+    Object.assign(childEnv, { OPSCAT_URL: `http://127.0.0.1:${plane.address().port}`,
+      OPSCAT_PROBE_KEY: 'ocs_' + '0'.repeat(48), E2E_DNS_LOG: dnsLog }, env);
+    const child = spawn(process.execPath, ['-r', preload, AGENT, '--probe', '--no-auto-update'],
+      { env: childEnv, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    const deadline = Date.now() + 20000;
+    while (reports.size < checks.length && Date.now() < deadline && child.exitCode === null) {
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(100);
+    }
+    child.kill('SIGKILL');
+    await new Promise((r) => plane.close(r));
+    let dnsAsked = [];
+    try { dnsAsked = fs.readFileSync(dnsLog, 'utf8').split('\n').filter(Boolean); } catch { /* none asked */ }
+    return { reports, stderr, dnsAsked };
+  }
+  const C = (id, type, tgt) => ({ id, type, target: tgt, intervalS: 60, timeoutMs: 1000, userAgent: null });
+  const err = (r) => (r && r.meta && r.meta.error) || '';
+  const snapshot = () => ({ hits: JSON.stringify(hits), tcp: tcpConns, udp: udpPackets });
+
+  const mChecks = [
+    C(1, 'http', `http://127.0.0.1:${HP}/m-literal`),
+    C(2, 'http', `http://internal.e2e.test:${HP}/m-name`),
+    C(3, 'http', `http://localhost:${HP}/m-localhost`),
+    C(4, 'http', `http://[::ffff:127.0.0.1]:${HP}/m-mapped`),
+    C(5, 'http', `http://2130706433:${HP}/m-decimal`),
+    C(6, 'tcp', `127.0.0.1:${TP}`),
+    C(7, 'tcp', `internal.e2e.test:${TP}`),
+    C(8, 'icmp', '169.254.169.254'),
+    C(9, 'traceroute', 'internal.e2e.test'),
+    C(10, 'dns', `x.e2e.test @ 127.0.0.1:${UP}`),
+    C(11, 'dns', 'internal.e2e.test'),
+    C(12, 'http', 'http://pub.e2e.test:9/'),
+    C(13, 'tcp', 'pub.e2e.test:9'),
+    C(14, 'http', `http://rebind.e2e.test:${HP}/m-rebind`),
+    C(15, 'http', `http://mixed.e2e.test:${HP}/m-mixed`),
+    C(16, 'dns', 'pub.e2e.test'),
+    C(17, 'icmp', 'mixed.e2e.test'),
+  ];
+  const s0 = snapshot();
+  const m = await runAgent({ checks: mChecks, env: { OPSCAT_PROBE_PUBLIC_ONLY: '1' } });
+  const R = (id) => m.reports.get(id);
+  chk('a managed agent reports every check — a refusal is a RESULT, not a skip',
+    m.reports.size === mChecks.length, `${m.reports.size}/${mChecks.length} ${m.stderr.slice(-300)}`);
+  const refusedIds = [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 17];
+  const notRefused = refusedIds.filter((id) => !(R(id) && R(id).ok === false && err(R(id)) === PRIVATE_REFUSED));
+  chk('managed: every private target is reported failed with the reason',
+    notRefused.length === 0, notRefused.map((id) => `${id}:${JSON.stringify(R(id))}`).join(' '));
+  chk('…a literal loopback URL (1)', err(R(1)) === PRIVATE_REFUSED);
+  chk('…a NAME that resolves to loopback (2)', err(R(2)) === PRIVATE_REFUSED);
+  chk('…localhost, through the real resolver (3)', err(R(3)) === PRIVATE_REFUSED);
+  chk('…an IPv4-mapped IPv6 literal (4)', err(R(4)) === PRIVATE_REFUSED);
+  chk('…the decimal spelling of 127.0.0.1 (5)', err(R(5)) === PRIVATE_REFUSED);
+  chk('…tcp to a literal and to a name (6, 7)', err(R(6)) === PRIVATE_REFUSED && err(R(7)) === PRIVATE_REFUSED);
+  chk('…ping at the metadata service (8)', err(R(8)) === PRIVATE_REFUSED);
+  chk('…traceroute to a private name (9)', err(R(9)) === PRIVATE_REFUSED);
+  chk('…a name with one public and one private record (15, 17)',
+    err(R(15)) === PRIVATE_REFUSED && err(R(17)) === PRIVATE_REFUSED);
+  chk('…a dns query to a private resolver (10)', err(R(10)) === RESOLVER_REFUSED, JSON.stringify(R(10)));
+  chk('…and the box\'s own resolver answering privately is not shown (11)',
+    err(R(11)) === PRIVATE_REFUSED && !(R(11) && R(11).meta && R(11).meta.addresses), JSON.stringify(R(11)));
+  const s1 = snapshot();
+  chk('ABSENCE: the loopback http stub heard nothing from the managed agent', s1.hits === s0.hits, s1.hits);
+  chk('ABSENCE: no tcp connection reached the stub', s1.tcp === s0.tcp, `${s1.tcp - s0.tcp}`);
+  chk('ABSENCE: no datagram reached the private resolver', s1.udp === s0.udp, `${s1.udp - s0.udp}`);
+  // "public runs": the answer is a public address, so the guard lets it through
+  // to a connection attempt (TEST-NET routes nowhere — the error is a timeout or
+  // an unreachable network, never the refusal).
+  chk('managed: a name resolving to a PUBLIC address is probed, not refused (http, tcp)',
+    !!R(12) && err(R(12)) !== PRIVATE_REFUSED && !!R(13) && err(R(13)) !== PRIVATE_REFUSED,
+    `${JSON.stringify(R(12))} ${JSON.stringify(R(13))}`);
+  chk('managed: a public dns answer is a passing check', !!R(16) && R(16).ok === true, JSON.stringify(R(16)));
+  // The rebinding resolver answers public first and loopback second. An agent
+  // that checks a name and then connects BY NAME asks twice and lands on the stub.
+  chk('managed: one DNS question per probe — the connection uses the checked answer',
+    m.dnsAsked.filter((n) => n === 'rebind.e2e.test').length === 1, m.dnsAsked.join(','));
+  chk('…so the rebinding answer never reached the stub', !JSON.parse(s1.hits)['/m-rebind']);
+
+  // The SERVER's word alone, for nodes provisioned before the env line existed.
+  const s2 = snapshot();
+  const h = await runAgent({ checks: [C(1, 'http', `http://127.0.0.1:${HP}/h-literal`),
+    C(2, 'tcp', `internal.e2e.test:${TP}`)], scope: 'public-only' });
+  chk('an agent with no env line obeys the work list\'s public-only header',
+    err(h.reports.get(1)) === PRIVATE_REFUSED && err(h.reports.get(2)) === PRIVATE_REFUSED,
+    `${JSON.stringify([...h.reports.values()])} ${h.stderr.slice(-300)}`);
+  const s3 = snapshot();
+  chk('…and nothing reached the stubs', s3.hits === s2.hits && s3.tcp === s2.tcp);
+
+  // A tenant's own sensor: none of this applies — the LAN is what it is for.
+  const t = await runAgent({ checks: [
+    C(1, 'http', `http://127.0.0.1:${HP}/t-literal`),
+    C(2, 'http', `http://internal.e2e.test:${HP}/t-name`),
+    C(3, 'tcp', `127.0.0.1:${TP}`),
+    C(4, 'dns', `x.e2e.test @ 127.0.0.1:${UP}`),
+    C(5, 'http', `http://127.0.0.1:${HP}/t-redirect`),
+    C(6, 'dns', 'internal.e2e.test'),
+  ] });
+  const T = (id) => t.reports.get(id);
+  const after = JSON.parse(snapshot().hits);
+  chk('tenant sensor: a private URL is probed and passes', !!T(1) && T(1).ok === true && after['/t-literal'] === 1,
+    `${JSON.stringify(T(1))} ${t.stderr.slice(-300)}`);
+  chk('tenant sensor: a private NAME too', !!T(2) && T(2).ok === true && after['/t-name'] === 1, JSON.stringify(T(2)));
+  chk('tenant sensor: tcp to the LAN connects', !!T(3) && T(3).ok === true && tcpConns > s3.tcp, JSON.stringify(T(3)));
+  chk('tenant sensor: a private resolver is asked', udpPackets > s3.udp, `${udpPackets - s3.udp}`);
+  chk('tenant sensor: its own resolver\'s private answer is shown',
+    !!T(6) && T(6).ok === true && JSON.stringify(T(6).meta.addresses) === '["10.1.2.3"]', JSON.stringify(T(6)));
+  chk('a redirect counts as reachable', !!T(5) && T(5).ok === true && T(5).meta.status === 302, JSON.stringify(T(5)));
+  chk('…and is NOT followed: the second hop never hears from the agent', !after['landing/landing'],
+    JSON.stringify(after));
+
+  await Promise.all([target, landing, tcpStub].map((srv) => new Promise((r) => srv.close(r))));
+  udpStub.close();
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

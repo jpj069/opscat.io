@@ -3,10 +3,12 @@
 // when a heartbeat stays silent past interval + grace, raise ONE
 // heartbeat_missed event (re-armed by the next successful ping).
 const q = require('../db/shim');
+const { orgUsableSql } = require('../lib/org-state');
 const { now } = require('../util');
 const pipeline = require('./pipeline');
 
-const getActive = q.prepare('SELECT * FROM heartbeats WHERE enabled = 1');
+const getActive = q.prepare(`SELECT h.* FROM heartbeats h JOIN organizations o ON o.id = h.org_id
+  WHERE h.enabled = 1 AND ${orgUsableSql('o')}`);
 // The whole decision — still silent past interval + grace, and this miss not
 // reported yet — lives in the WHERE, evaluated against the row as it is NOW,
 // and `changes` says whether this sweep owns the miss. Deciding it in JS from a

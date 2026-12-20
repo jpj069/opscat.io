@@ -87,6 +87,24 @@ async function main() {
     body: JSON.stringify({ client_name: 'bad', redirect_uris: ['http://evil.example/cb'] }),
   });
   chk('DCR rejects non-loopback http redirect', badUri.status === 400, `got ${badUri.status}`);
+  // Asked of the validator rather than over the wire: registration is limited
+  // to a handful a minute per address, and this is a table.
+  const oauthLib = require('./src/lib/oauth');
+  for (const uri of ['javascript:alert(document.domain)', 'JavaScript:alert(1)', 'data:text/html,<script>alert(1)</script>',
+    'vbscript:msgbox(1)', 'file:///etc/passwd', 'blob:https://opscat.test/x', 'about:blank']) {
+    chk(`a redirect URI the browser itself executes or renders is refused (${uri.slice(0, 14)}…)`,
+      oauthLib.validRedirectUri(uri) === false);
+  }
+  chk('a native app\'s own scheme is still a redirect target',
+    oauthLib.validRedirectUri('opscat://auth') && oauthLib.validRedirectUri('cursor://anysphere.cursor-mcp/oauth/callback'));
+  chk('…and so are https and loopback http', oauthLib.validRedirectUri('https://claude.ai/api/mcp/auth_callback')
+    && oauthLib.validRedirectUri('http://127.0.0.1:9999/cb'));
+  chk('an absurdly long redirect URI is refused', oauthLib.validRedirectUri(`https://a.example/${'x'.repeat(600)}`) === false);
+  let tooMany = null;
+  try {
+    await oauthLib.registerClient({ name: 'many', redirectUris: Array.from({ length: 11 }, (_, i) => `https://a.example/${i}`) });
+  } catch (e) { tooMany = e.message; }
+  chk('a client may not register an unbounded list of them', /at most 10/.test(tooMany || ''), String(tooMany));
 
   // ── 2. authorize (PKCE S256) ─────────────────────────────────────────────
   const verifier = crypto.randomBytes(32).toString('base64url');
@@ -179,8 +197,8 @@ async function main() {
   const refreshed = await tokenReq({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: tokens.refresh_token });
   const rt = await refreshed.json();
   chk('refresh token rotates', refreshed.status === 200 && rt.access_token !== tokens.access_token, JSON.stringify(rt));
-  const reuse = await tokenReq({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: tokens.refresh_token });
-  chk('a rotated refresh token cannot be reused', reuse.status === 400, `got ${reuse.status}`);
+  // Presenting `tokens.refresh_token` again is covered — with its grace window
+  // and the grant revocation it now causes — in the reuse section at the end.
 
   /* A membership revoked since the last refresh ends the grant.
    *
@@ -475,6 +493,23 @@ async function main() {
   // ── 5e. M3 generic REST API via token ────────────────────────────────────
   const restRead = await fetch(`${B}/api/events`, { headers: { authorization: `Bearer ${AT}` } });
   chk('REST /api/events with an OAuth token → 200', restRead.status === 200, `got ${restRead.status}`);
+  // The tool LIST of a session is decided when it initializes. `S` was opened by
+  // a read+write token; the same person's read-only token presented on it must
+  // not inherit the write tools that session registered.
+  const maintBefore = Number((await q.prepare('SELECT COUNT(*) c FROM maintenance_windows WHERE org_id = ?').get(org.id)).c);
+  const roOnRw = await parse(await roMcp({
+    jsonrpc: '2.0', method: 'tools/call', id: 3,
+    params: { name: 'opscat_create_maintenance', arguments: { name: 'ro-on-rw', startsAt: Date.now() + 3600000, endsAt: Date.now() + 7200000 } },
+  }, S));
+  chk('a read-only token on a session a read+write token opened cannot call a write tool',
+    /not granted|scope/i.test(JSON.stringify(roOnRw)), JSON.stringify(roOnRw).slice(0, 200));
+  chk('…and nothing was written',
+    Number((await q.prepare('SELECT COUNT(*) c FROM maintenance_windows WHERE org_id = ?').get(org.id)).c) === maintBefore);
+  const roReadOnRw = await parse(await roMcp({
+    jsonrpc: '2.0', method: 'tools/call', id: 4, params: { name: 'opscat_get_dashboard', arguments: {} },
+  }, S));
+  chk('…while a read tool still answers it', !roReadOnRw.result?.isError && !roReadOnRw.error, JSON.stringify(roReadOnRw).slice(0, 160));
+
   const restReadRo = await fetch(`${B}/api/events`, { headers: { authorization: `Bearer ${roTok.access_token}` } });
   chk('REST read works with a read-only token', restReadRo.status === 200, `got ${restReadRo.status}`);
   const restWriteRo = await fetch(`${B}/api/cases/${anyCase.id}`, {
@@ -788,7 +823,23 @@ async function main() {
   chk('…with the SAME organizations — a refresh may not widen or narrow the grant',
     (await rList()).count === 3);
 
+  // A resource is registered once, at initialize, for the organizations the
+  // connection covered THEN. Read it before the membership goes, so the refusal
+  // afterwards is a change and not a resource that never worked.
+  const readOrgRes = async (orgId, id) => parse(await rMcp({
+    jsonrpc: '2.0', method: 'resources/read', id, params: { uri: `opscat://org/${orgId}/incidents/open` },
+  }, rS));
+  const resBefore = await readOrgRes(ORG_B.id, 33);
+  chk('a multi-org session reads an organization\'s open-incidents resource',
+    JSON.stringify(resBefore).includes('incidents') && !resBefore.error, JSON.stringify(resBefore).slice(0, 160));
+
   await removeMembership(user.id, ORG_B.id);
+  const resAfter = await readOrgRes(ORG_B.id, 34);
+  chk('…and is refused it on the SAME session once the membership is gone',
+    /no longer covers/.test(JSON.stringify(resAfter)) && !JSON.stringify(resAfter).includes('"count"'),
+    JSON.stringify(resAfter).slice(0, 200));
+  chk('…while another organization\'s resource still reads',
+    JSON.stringify(await readOrgRes(ORG_C.id, 35)).includes('incidents'));
   const meGone = await meAs(MT, ORG_B.id);
   chk('REST: an org the person was REMOVED from is refused on the next request, same token',
     meGone.status === 403, `got ${meGone.status}`);
@@ -908,7 +959,311 @@ async function main() {
   chk('the old cookie is anonymous now: authorize bounces to the login page',
     swDead.status === 302 && (swDead.headers.get('location') || '').startsWith('/app/?next='), String(swDead.status));
 
+  // ── refresh-token reuse detection (RFC 9700 §4.14.2) ─────────────────────
+  // A rotated refresh token used to be DELETED, so presenting it again answered
+  // "unknown token" and nothing else happened: whoever held the other copy kept
+  // a live branch of the grant and nobody was told. Now it is a tombstone until
+  // its own expiry, and presenting it again revokes the whole grant — except
+  // inside the lost-response window (lib/oauth.js § GRACE_MS), which is what
+  // keeps the phone app signed in when a refresh answer dies on the network.
+  //
+  // Grants here are minted through the LIBRARY's issueCode and exchanged over
+  // the wire: the consent screen is covered above, and the authorize and
+  // register endpoints are rate-limited per address — a dozen more grants
+  // through them would push the sections after this one into 429s that look
+  // exactly like broken routes. The token endpoint is the door under test, so
+  // every exchange and refresh below is real HTTP.
+  //
+  // Time is DRIVEN: the window is crossed by moving a row's `rotated_at` back,
+  // never by waiting a minute.
+  {
+    const h = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+    const regClient = (name) => oauthLib.registerClient({
+      name, redirectUris: ['http://127.0.0.1:9999/cb'], scopes: 'read write' });
+    const grantFor = async (cl) => {
+      const v = crypto.randomBytes(32).toString('base64url');
+      const c = await oauthLib.issueCode({
+        clientId: cl.client_id, userId: user.id, orgId: org.id, orgScope: 'list', orgIds: [org.id],
+        redirectUri: 'http://127.0.0.1:9999/cb', codeChallenge: crypto.createHash('sha256').update(v).digest('base64url'),
+        scopes: ['read', 'write'], resource: `${config.baseUrl}/mcp`,
+      });
+      return (await tokenReq({
+        grant_type: 'authorization_code', client_id: cl.client_id, code: c,
+        redirect_uri: 'http://127.0.0.1:9999/cb', code_verifier: v,
+      })).json();
+    };
+    const refreshOf = async (cl, rtok) => {
+      const r = await tokenReq({ grant_type: 'refresh_token', client_id: cl.client_id, refresh_token: rtok });
+      return { status: r.status, body: await r.json().catch(() => ({})) };
+    };
+    const apiStatus = async (bearer) => (await meAs(bearer)).status;
+    const rowOf = (tok) => q.prepare('SELECT * FROM oauth_tokens WHERE token_hash = ?').get(h(tok));
+    const backdate = (tok, ms) => q.prepare(
+      'UPDATE oauth_tokens SET rotated_at = rotated_at - ? WHERE token_hash = ?').run(ms, h(tok));
+
+    // ── normal rotation, three generations ──
+    const rc = await regClient('Reuse');
+    const g0 = await grantFor(rc);
+    chk('reuse: the code exchange mints a pair', !!g0.refresh_token && !!g0.access_token, JSON.stringify(g0).slice(0, 120));
+    const g1 = await refreshOf(rc, g0.refresh_token);
+    const g2 = await refreshOf(rc, g1.body.refresh_token);
+    chk('normal rotation keeps working, generation after generation',
+      g1.status === 200 && g2.status === 200 && !!g2.body.refresh_token
+        && new Set([g0.refresh_token, g1.body.refresh_token, g2.body.refresh_token]).size === 3,
+      `${g1.status} ${g2.status}`);
+    chk('…and every generation belongs to the one grant the code exchange started',
+      (await rowOf(g2.body.refresh_token))?.grant_id === (await rowOf(g0.refresh_token))?.grant_id
+        && !!(await rowOf(g0.refresh_token))?.grant_id);
+    chk('a rotated refresh token is KEPT, marked rotated — not deleted',
+      (await rowOf(g1.body.refresh_token))?.rotated_at > 0);
+    chk('the newest pair works', await apiStatus(g2.body.access_token) === 200);
+
+    // Two grants that must survive: the SAME client authorized a second time
+    // (a second device), and another client of the same person.
+    const sameClientOther = await grantFor(rc);
+    const otherClient = await regClient('Bystander');
+    const otherGrant = await grantFor(otherClient);
+
+    // ── replay after the successor was USED → the whole grant goes ──
+    const rcGrant = (await rowOf(g0.refresh_token))?.grant_id;
+    const replay = await refreshOf(rc, g1.body.refresh_token);
+    chk('replaying a rotated token once its successor was used → invalid_grant',
+      replay.status === 400 && replay.body.error === 'invalid_grant', `${replay.status} ${JSON.stringify(replay.body)}`);
+    chk('…and the successor\'s access token stops working (401)', await apiStatus(g2.body.access_token) === 401);
+    const afterRevoke = await refreshOf(rc, g2.body.refresh_token);
+    chk('…and the successor\'s refresh token is refused too', afterRevoke.status === 400
+      && afterRevoke.body.error === 'invalid_grant', `${afterRevoke.status}`);
+    chk('…no token of that grant is left at all, tombstones included', !!rcGrant && (await q.prepare(
+      'SELECT COUNT(*) c FROM oauth_tokens WHERE grant_id = ?').get(rcGrant)).c === 0);
+    chk('the same client\'s OTHER grant is not touched',
+      await apiStatus(sameClientOther.access_token) === 200
+        && (await refreshOf(rc, sameClientOther.refresh_token)).status === 200);
+    chk('…nor another client\'s grant of the same person',
+      await apiStatus(otherGrant.access_token) === 200
+        && (await refreshOf(otherClient, otherGrant.refresh_token)).status === 200);
+    const reuseAudit = await q.prepare(
+      "SELECT user_id, org_id, detail FROM audit_log WHERE action = 'mcp.refresh_reuse' AND detail LIKE ?")
+      .get(`client=${rc.client_id} %`);
+    chk('the revocation is audited, against the grant\'s person and org',
+      !!reuseAudit && reuseAudit.user_id === user.id && reuseAudit.org_id === org.id, JSON.stringify(reuseAudit));
+    chk('…naming the grant and never the token',
+      !!reuseAudit && /grant=\S+ revoked=\d+/.test(reuseAudit.detail)
+        && !reuseAudit.detail.includes(g1.body.refresh_token) && !reuseAudit.detail.includes(h(g1.body.refresh_token)),
+      reuseAudit?.detail);
+
+    // ── lost response: replay inside the window, successor untouched → rotate again ──
+    const lc = await regClient('LostResponse');
+    const l0 = await grantFor(lc);
+    const l1 = await refreshOf(lc, l0.refresh_token);           // this answer "never arrived"
+    const l2 = await refreshOf(lc, l0.refresh_token);           // so the client retries
+    chk('a replay inside the window with an UNUSED successor is answered, not punished',
+      l1.status === 200 && l2.status === 200 && !!l2.body.access_token
+        && l2.body.refresh_token !== l1.body.refresh_token, `${l1.status} ${l2.status} ${JSON.stringify(l2.body).slice(0, 80)}`);
+    chk('…the retry\'s pair works', await apiStatus(l2.body.access_token) === 200);
+    chk('…the unused successor\'s access token is dead (401)', await apiStatus(l1.body.access_token) === 401);
+    chk('…and its refresh token is invalidated (superseded, not live)',
+      (await rowOf(l1.body.refresh_token))?.revoked_at > 0);
+    chk('…leaving exactly ONE live refresh token in the grant', (await q.prepare(`SELECT COUNT(*) c FROM oauth_tokens
+      WHERE grant_id = ? AND kind = 'refresh' AND rotated_at IS NULL AND revoked_at IS NULL`)
+      .get((await rowOf(l0.refresh_token))?.grant_id ?? null)).c === 1);
+    chk('nothing is audited for a lost-response retry', !(await q.prepare(
+      "SELECT 1 AS x FROM audit_log WHERE action = 'mcp.refresh_reuse' AND detail LIKE ?").get(`client=${lc.client_id} %`)));
+    // The superseded successor, presented later, IS reuse: that is the case where
+    // the "retry" was somebody else racing the real client, and the real client
+    // now holds the dead copy.
+    const l3 = await refreshOf(lc, l2.body.refresh_token);
+    const lSuper = await refreshOf(lc, l1.body.refresh_token);
+    chk('presenting the superseded successor later revokes the grant',
+      l3.status === 200 && lSuper.status === 400 && lSuper.body.error === 'invalid_grant'
+        && await apiStatus(l3.body.access_token) === 401, `${l3.status} ${lSuper.status}`);
+
+    // ── the window closes early once the successor's ACCESS token was used ──
+    const ac = await regClient('AccessUsed');
+    const a0 = await grantFor(ac);
+    const a1 = await refreshOf(ac, a0.refresh_token);
+    chk('(the successor\'s access token is used once)', await apiStatus(a1.body.access_token) === 200);
+    const aReplay = await refreshOf(ac, a0.refresh_token);
+    chk('a replay inside the window after the new ACCESS token was used is reuse',
+      aReplay.status === 400 && aReplay.body.error === 'invalid_grant', `${aReplay.status}`);
+    chk('…and revokes the grant', await apiStatus(a1.body.access_token) === 401
+      && (await refreshOf(ac, a1.body.refresh_token)).status === 400);
+
+    // ── …and once the successor's REFRESH token was rotated (its access never used) ──
+    const uc = await regClient('RefreshUsed');
+    const u0 = await grantFor(uc);
+    const u1 = await refreshOf(uc, u0.refresh_token);
+    const u2 = await refreshOf(uc, u1.body.refresh_token);
+    const uReplay = await refreshOf(uc, u0.refresh_token);
+    chk('a replay inside the window after the successor REFRESH token was rotated is reuse',
+      u1.status === 200 && u2.status === 200 && uReplay.status === 400 && uReplay.body.error === 'invalid_grant'
+        && await apiStatus(u2.body.access_token) === 401, `${u1.status} ${u2.status} ${uReplay.status}`);
+
+    // ── two retries at the same instant still leave ONE live branch ──
+    // The row lock is what makes "rotated? and what did it issue?" a question
+    // asked after the previous presentation COMMITTED. Without it two
+    // lost-response retries both see the same unused successor, both supersede
+    // it, and both issue a live pair — two branches of one grant, which is the
+    // thing rotation exists to prevent. A race over HTTP lands in that gap only
+    // by luck, so the interleaving is STAGED: the membership callback runs inside
+    // the transaction after the grace decision, and holds each caller until
+    // both have arrived (or 400 ms pass). With the lock only one can be inside
+    // at a time; without it both are, and both issue.
+    const kc = await regClient('Interleave');
+    const k0 = await grantFor(kc);
+    await refreshOf(kc, k0.refresh_token);                       // successor, never used
+    let arrived = 0;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const hold = async () => {
+      arrived += 1;
+      if (arrived >= 2) release();
+      await Promise.race([gate, new Promise((r) => { setTimeout(r, 400); })]);
+      return true;
+    };
+    const both = await Promise.all([0, 1].map(() =>
+      oauthLib.rotateRefresh(k0.refresh_token, kc.client_id, { stillAllowed: hold })));
+    const kGrant = (await rowOf(k0.refresh_token))?.grant_id ?? null;
+    const kLive = (await q.prepare(`SELECT COUNT(*) c FROM oauth_tokens
+      WHERE grant_id = ? AND kind = 'refresh' AND rotated_at IS NULL AND revoked_at IS NULL`).get(kGrant)).c;
+    chk('two simultaneous retries are both answered…', both.every((r) => !!r.tokens), JSON.stringify(both.map((r) => r.error)));
+    chk('…but leave exactly ONE live refresh token (serialised on the row)', kLive === 1, `${kLive} live`);
+
+    // ── the window, driven both sides ──
+    const wc = await regClient('WindowInside');
+    const w0 = await grantFor(wc);
+    const w1 = await refreshOf(wc, w0.refresh_token);
+    await backdate(w0.refresh_token, oauthLib.GRACE_MS - 1000);  // 59s ago
+    const wRetry = await refreshOf(wc, w0.refresh_token);
+    chk('59 s after the rotation, an untouched successor still allows the retry',
+      w1.status === 200 && wRetry.status === 200, `${w1.status} ${wRetry.status}`);
+    const xc = await regClient('WindowOutside');
+    const x0 = await grantFor(xc);
+    const x1 = await refreshOf(xc, x0.refresh_token);
+    await backdate(x0.refresh_token, oauthLib.GRACE_MS + 1000);  // 61s ago
+    const xReplay = await refreshOf(xc, x0.refresh_token);
+    chk('61 s after the rotation, the same replay is reuse → invalid_grant',
+      x1.status === 200 && xReplay.status === 400 && xReplay.body.error === 'invalid_grant', `${x1.status} ${xReplay.status}`);
+    chk('…and the untouched successor dies with the grant (401, refresh refused)',
+      await apiStatus(x1.body.access_token) === 401 && (await refreshOf(xc, x1.body.refresh_token)).status === 400);
+
+    // ── detection survives the hourly housekeeping ──
+    // `purgeExpired` now runs (it existed and nothing called it); it must not
+    // take the tombstones, or reuse goes back to "unknown token" an hour later.
+    const pc = await regClient('Housekeeping');
+    const p0 = await grantFor(pc);
+    const p1 = await refreshOf(pc, p0.refresh_token);
+    await apiStatus(p1.body.access_token);
+    await require('./src/engine/retention').prune();
+    chk('the hourly sweep keeps an unexpired rotated token', !!(await rowOf(p0.refresh_token))?.rotated_at);
+    const pReplay = await refreshOf(pc, p0.refresh_token);
+    chk('…so a replay after the sweep is still recognised as reuse',
+      pReplay.status === 400 && await apiStatus(p1.body.access_token) === 401, `${pReplay.status}`);
+
+    // ── the DCR sweep ──
+    const DAY = 86400000;
+    const T = Date.now();
+    const setClient = (cl, cols) => q.prepare(`UPDATE oauth_clients SET created_at = ?, authorized_at = ?,
+      last_active_at = ? WHERE client_id = ?`).run(cols.created, cols.authorized ?? null, cols.active ?? null, cl.client_id);
+    const exists = async (cl) => !!(await q.prepare('SELECT 1 AS x FROM oauth_clients WHERE client_id = ?').get(cl.client_id));
+    // The code exchange above stamps the client — read back, because a sweep
+    // that cannot see "authorized" would take every client after 7 days.
+    const rcRow = await q.prepare('SELECT authorized_at, last_active_at FROM oauth_clients WHERE client_id = ?').get(rc.client_id);
+    chk('a completed authorization is recorded on the client', rcRow?.authorized_at > 0 && rcRow?.last_active_at >= rcRow?.authorized_at,
+      JSON.stringify(rcRow));
+    await q.prepare('UPDATE oauth_clients SET last_active_at = 1 WHERE client_id = ?').run(wc.client_id);
+    const wMove = await refreshOf(wc, wRetry.body.refresh_token);
+    const wRow = await q.prepare('SELECT last_active_at FROM oauth_clients WHERE client_id = ?').get(wc.client_id);
+    chk('…and a refresh moves its last activity', wMove.status === 200 && wRow?.last_active_at >= T - 60000,
+      `${wMove.status} ${JSON.stringify(wRow)}`);
+
+    const staleNew = await regClient('never-authorized-8d');
+    await setClient(staleNew, { created: T - 8 * DAY });
+    const freshNew = await regClient('never-authorized-1d');
+    await setClient(freshNew, { created: T - DAY });
+    const dormant = await regClient('dormant-100d');
+    await setClient(dormant, { created: T - 200 * DAY, authorized: T - 200 * DAY, active: T - 100 * DAY });
+    await q.prepare(`INSERT INTO oauth_tokens (token_hash, kind, client_id, user_id, org_id, scopes, expires_at, created_at, grant_id)
+      VALUES (?, 'refresh', ?, ?, ?, 'read', ?, ?, 'dormant-grant')`).run(h('dormant-dead'), dormant.client_id, user.id, org.id, T - 70 * DAY, T - 100 * DAY);
+    // Unexpired rows, but none of them USABLE: a rotated tombstone and a
+    // superseded refresh token are evidence, not a grant. (Not a state the token
+    // endpoint leaves behind on its own — a tombstone always has a live
+    // descendant — so it is built here, to pin what "live" means.)
+    const deadOnly = await regClient('tombstones-only');
+    await setClient(deadOnly, { created: T - 200 * DAY, authorized: T - 200 * DAY, active: T - 100 * DAY });
+    for (const [tag, col] of [['tomb', 'rotated_at'], ['super', 'revoked_at']]) {
+      await q.prepare(`INSERT INTO oauth_tokens (token_hash, kind, client_id, user_id, org_id, scopes, expires_at, created_at,
+        grant_id, ${col}) VALUES (?, 'refresh', ?, ?, ?, 'read', ?, ?, 'dead-only', ?)`)
+        .run(h(`dead-only-${tag}`), deadOnly.client_id, user.id, org.id, T + DAY, T - 100 * DAY, T - 100 * DAY);
+    }
+    const recent = await regClient('authorized-10d-ago');
+    await setClient(recent, { created: T - 30 * DAY, authorized: T - 30 * DAY, active: T - 10 * DAY });
+    // Old by every timestamp, but a LIVE grant: never deleted.
+    const liveOld = await regClient('dormant-but-live');
+    await setClient(liveOld, { created: T - 200 * DAY, authorized: T - 200 * DAY, active: T - 100 * DAY });
+    const liveTok = await grantFor(liveOld);
+    await setClient(liveOld, { created: T - 200 * DAY, authorized: T - 200 * DAY, active: T - 100 * DAY });
+    // Registered long ago and authorized never as far as the columns know (a
+    // client from before the columns existed), but holding a live grant.
+    const legacyLive = await regClient('legacy-live');
+    await grantFor(legacyLive);
+    await setClient(legacyLive, { created: T - 300 * DAY });
+    // Mid-consent: an unexpired code and nothing else.
+    const midConsent = await regClient('mid-consent');
+    await setClient(midConsent, { created: T - 30 * DAY });
+    await oauthLib.issueCode({ clientId: midConsent.client_id, userId: user.id, orgId: org.id, orgScope: 'list', orgIds: [org.id],
+      redirectUri: 'http://127.0.0.1:9999/cb', codeChallenge: 'x', scopes: ['read'], resource: null });
+
+    const swept = await oauthLib.sweepClients(T);
+    chk('DCR sweep deletes a client that never authorized within 7 days', !(await exists(staleNew)));
+    chk('…and one whose last token is older than 90 days, with no live grant', !(await exists(dormant)));
+    chk('…taking its dead tokens with it', !(await q.prepare('SELECT 1 AS x FROM oauth_tokens WHERE client_id = ?').get(dormant.client_id)));
+    chk('…and one whose only unexpired rows are a tombstone and a superseded token', !(await exists(deadOnly)));
+    chk('…and reports exactly those three', swept === 3, `swept ${swept}`);
+    chk('it keeps a fresh registration', await exists(freshNew));
+    chk('…a client active 10 days ago', await exists(recent));
+    chk('…a client with a LIVE grant however old its timestamps',
+      await exists(liveOld) && await apiStatus(liveTok.access_token) === 200);
+    chk('…a never-stamped client that holds a live grant', await exists(legacyLive));
+    chk('…a client in the middle of a consent (an unexpired code)', await exists(midConsent));
+    chk('…and every client in use above', await exists(rc) && await exists(otherClient));
+
+    // Bounded per run, and the hourly housekeeping is what calls it.
+    const bounded = [];
+    for (let i = 0; i < 3; i++) {
+      const c = await regClient(`bounded-${i}`);
+      await setClient(c, { created: T - 9 * DAY });
+      bounded.push(c);
+    }
+    const firstPass = await oauthLib.sweepClients(T, { limit: 2 });
+    const leftAfterFirst = (await Promise.all(bounded.map(exists))).filter(Boolean).length;
+    chk('a sweep deletes at most its limit per run', firstPass === 2 && leftAfterFirst === 1, `${firstPass} ${leftAfterFirst}`);
+    await require('./src/engine/retention').prune();
+    chk('…and the hourly housekeeping takes the rest', !(await Promise.all(bounded.map(exists))).some(Boolean));
+  }
+
   // (no row cleanup: the whole database goes with the temp directory)
+  // ── the session store is bounded ───────────────────────────────────────────
+  // Driven directly: over the wire this would take twenty-one real sessions and
+  // say nothing more. Every `initialize` keeps a server object for an idle
+  // hour, and a valid token may send as many as it likes.
+  {
+    const { McpSessionStore, MAX_SESSIONS_PER_USER } = require('./src/mcp/http-session');
+    const st = new McpSessionStore('e2e');
+    clearInterval(st.timer);
+    const closed = [];
+    const fake = (name) => ({ close: () => { closed.push(name); } });
+    st.add('other-1', fake('other-1'), 'user-b', 'org', {});
+    for (let i = 0; i < MAX_SESSIONS_PER_USER; i++) st.add(`a-${i}`, fake(`a-${i}`), 'user-a', 'org', {});
+    for (const [id, sess] of st.sessions) sess.lastSeenAt = id === 'a-3' ? 1000 : 2000;   // a-3 has been quiet longest
+    st.add('a-new', fake('a-new'), 'user-a', 'org', {});
+    chk('one person holds at most twenty MCP sessions',
+      [...st.sessions.values()].filter((x) => x.userId === 'user-a').length === MAX_SESSIONS_PER_USER,
+      String(st.size));
+    chk('…the one retired is the one that has been quiet longest, and it is closed',
+      !st.sessions.has('a-3') && closed.join() === 'a-3' && st.sessions.has('a-new'), closed.join());
+    chk('…and nobody else\'s session is touched', st.sessions.has('other-1'));
+  }
+
   report();
 }
 

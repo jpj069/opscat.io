@@ -172,3 +172,19 @@ beside the app, which is not listening yet, and before the retry the new
 interface had no peers for a whole `OPSCAT_POLL_MS`. A failed poll logs its
 reason (`fetch failed`, or the HTTP status — `404` means the server runs no
 tunnel), the first success after failures logs `peer poll recovered`.
+
+A line is attributed when it ARRIVES, not when it is shipped: the source address
+is resolved to its endpoint through the peer list the interface was last
+reconciled from, the queue is per address and endpoint, and each batch names the
+endpoint (`endpointId`). The server refuses a batch whose endpoint no longer
+holds the address, so lines buffered across a reconcile never land with the
+address's next holder. An address the list does not name — before the first
+successful poll, or a peer removed in that very pass — is counted as
+unattributed and dropped. A refused tunnel batch parks only that queue; it never
+exits the process.
+
+The container (`tunnel-entrypoint.sh`) puts its own nftables ruleset on the
+tunnel interface before the interface exists: nothing is forwarded in or out of
+it (no peer to peer, no peer to the compose network), and the only local traffic
+accepted from it is syslog on the gateway's inner address plus ping. If the
+ruleset does not apply, the container refuses to start.

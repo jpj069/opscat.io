@@ -139,27 +139,53 @@ let refusedTenants = 0;   // tokens turned away because MAX_TENANTS was reached
 let unattributed = 0;     // messages with no usable token — nobody to bill them to
 let badKeyDrops = 0;      // messages for a token the server has refused recently
 
-function newStream(token) {
-  return {
+function newStream(token, extra) {
+  return Object.assign({
     token,
     queue: [],
     dropped: 0, received: 0, shipped: 0,
     cfg: Object.assign({}, DEFAULT_CFG),
     polledAt: 0, flushing: false, retryAt: 0, backoffMs: 0, badUntil: 0,
-  };
+    // `proven` = the server has accepted this stream's key at least once. Until
+    // then it is a string a stranger put in a message. `lastMessageAt` is what
+    // "idle" means: a stream nobody sends on, not one we have not polled.
+    proven: false, lastMessageAt: Date.now(),
+  }, extra);
 }
 
 /**
  * The stream a token belongs to, creating it on first sight.
  * @returns {any|null} null when the tenant cap is reached — the caller drops.
  */
-function streamFor(token) {
+function streamFor(token, extra) {
   const have = streams.get(token);
   if (have) return have;
-  if (streams.size >= MAX_TENANTS) { refusedTenants += 1; return null; }
-  const st = newStream(token);
+  if (streams.size >= MAX_TENANTS && !evictUnproven()) { refusedTenants += 1; return null; }
+  const st = newStream(token, extra);
   streams.set(token, st);
   return st;
+}
+
+/**
+ * Make room at the cap by forgetting a stream the server has never accepted.
+ *
+ * The token is chosen by whoever opened the socket, so without this the cap is
+ * a lock anybody can close: MAX_TENANTS made-up tokens fill the map, each is
+ * remembered as "refused" and re-checked for ever, and every real tenant that
+ * arrives afterwards is turned away. A stream the server HAS accepted is never
+ * given up here — strangers can only push out other strangers.
+ * @returns {boolean} true when a slot was freed
+ */
+function evictUnproven() {
+  let victim = null;
+  for (const st of streams.values()) {
+    if (st.proven || st.flushing) continue;
+    if (!victim || st.lastMessageAt < victim.lastMessageAt) victim = st;
+  }
+  if (!victim) return false;
+  badKeyDrops += victim.queue.length;
+  streams.delete(victim.token);
+  return true;
 }
 
 // ── server-side configuration, polled per key ───────────────────────────────
@@ -175,6 +201,7 @@ async function pollConfig(st) {
     });
     if (r.status === 401 || r.status === 403) return false;
     if (!r.ok) return true;
+    st.proven = true;
     const c = await r.json();
     const was = st.cfg.enabled;
     st.cfg = Object.assign(st.cfg, c);
@@ -203,7 +230,12 @@ async function pollConfig(st) {
  * is remembered as bad for a while and its queue is dropped.
  */
 function keyRefused(st) {
-  if (!GATEWAY) {
+  /* TUNNEL belongs with the gateway here, and it used to fall through to the
+   * collector's exit: a 404 for ONE stale peer (deleted, not yet reconciled
+   * away) restarted the process that carries every tenant's tunnel. The
+   * "stream" in tunnel mode is an address and an endpoint, never a credential
+   * somebody put in an env file. */
+  if (!GATEWAY && !TUNNEL) {
     log('FATAL: the collector key was refused — has it been rotated or revoked?');
     process.exit(3);
   }
@@ -216,6 +248,7 @@ function keyRefused(st) {
 // ── receiving ───────────────────────────────────────────────────────────────
 function enqueue(st, entry) {
   st.received += 1;
+  st.lastMessageAt = Date.now();
   if (st.queue.length >= MAX_QUEUE) {
     // Drop the OLDEST: during an outage the newest lines are the ones somebody
     // is about to be paged about.
@@ -239,7 +272,18 @@ function onMessage(raw, peer) {
      * would attribute a spoofed packet from the internet, so those two facts
      * are one decision and not two. */
     if (!peer || peer === 'unknown') { unattributed += 1; return; }
-    st = streamFor(peer);
+    /* ...and the address is resolved to its endpoint HERE, at arrival, against
+     * the peer list the interface is configured from right now. A line can sit
+     * in the queue through an outage; if it were resolved when it is SHIPPED, a
+     * reconcile in between (endpoint deleted, address rested and given to
+     * another organization) would write it into the new holder's logs. So the
+     * queue is per address AND endpoint, and the batch says which endpoint it
+     * belonged to — the server refuses it if that is no longer the holder. An
+     * address the list does not name has no endpoint to belong to (no list yet
+     * at boot, or a peer removed in this very reconcile): counted, not shipped. */
+    const endpointId = peerIndex.get(peer);
+    if (endpointId === undefined) { unattributed += 1; return; }
+    st = streamFor(`${peer}#${endpointId}`, { sourceIp: peer, endpointId });
     if (!st) return;                                   // tenant cap — already counted
     if (st.badUntil > Date.now()) { badKeyDrops += 1; return; }
   } else if (GATEWAY) {
@@ -264,8 +308,11 @@ async function flush(st) {
   if (st.flushing || !st.queue.length) return;
   if (!st.cfg.enabled) return;                 // the server said stop; keep buffering
   st.flushing = true;
+  // Outside the `try`, because the `catch` has to be able to put it back.
+  let batch = [];
+  let answered = false;
   try {
-    const batch = st.queue.splice(0, st.cfg.batchMax || 500);
+    batch = st.queue.splice(0, st.cfg.batchMax || 500);
     /* The device prefix is applied HERE and not where the line was parsed, so
      * that it is always the prefix the server currently says — a batch that sat
      * in the queue through an outage, or through an operator changing it, ships
@@ -292,9 +339,12 @@ async function flush(st) {
         authorization: `Bearer ${TUNNEL ? TUNNEL_KEY : st.token}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify(TUNNEL ? { sourceIp: st.token, logs } : { logs }),
+      body: JSON.stringify(TUNNEL
+        ? { sourceIp: st.sourceIp, endpointId: st.endpointId, logs } : { logs }),
     });
+    answered = true;
     if (r.ok) {
+      st.proven = true;
       st.shipped += batch.length;
       st.backoffMs = 0;
       st.retryAt = 0;
@@ -321,10 +371,12 @@ async function flush(st) {
       keyRefused(st);
       return;
     }
-    /* An inner address no endpoint holds. The peer was almost certainly deleted
-     * and the interface has not been reconciled yet, so the next sweep removes
-     * it — until then this stops one stale peer from turning every packet into
-     * an HTTPS round trip. */
+    /* An inner address no endpoint holds — or no longer the endpoint these
+     * lines arrived for. The peer was almost certainly deleted and the interface
+     * has not been reconciled yet, so the next sweep removes it; until then this
+     * stops one stale peer from turning every packet into an HTTPS round trip.
+     * Only THIS address-and-endpoint queue is parked: the address's new holder
+     * has a queue of its own. */
     if (TUNNEL && r.status === 404) {
       st.dropped += batch.length;
       keyRefused(st);
@@ -342,6 +394,12 @@ async function flush(st) {
       log(`ship refused (${r.status}) — ${batch.length} lines discarded`);
     }
   } catch (e) {
+    /* The request never got an answer — a dropped connection, a DNS failure, a
+     * server restarting. The batch had already been taken OFF the queue, and
+     * this branch used to back off and leave it there: every line in flight
+     * during a deploy was gone, with a "ship error" in the log and nothing in
+     * the drop counter. Back it goes, in front, in order. */
+    if (!answered) st.queue.unshift(...batch);
     st.backoffMs = Math.min(st.backoffMs ? st.backoffMs * 2 : 1000, 60000);
     st.retryAt = Date.now() + st.backoffMs;
     log('ship error:', e.message);
@@ -386,7 +444,10 @@ function sweepIdle() {
   const cutoff = Date.now() - Math.max(POLL_MS * 2, 600000);
   for (const [token, st] of streams) {
     if (st.queue.length || st.flushing) continue;
-    if (st.polledAt > cutoff || st.badUntil > Date.now()) continue;
+    // Idle by MESSAGES. This used to read `polledAt`, which the tick refreshed
+    // for every stream every POLL_MS — so nothing was ever idle and the map
+    // only grew.
+    if (st.lastMessageAt > cutoff || st.badUntil > Date.now()) continue;
     streams.delete(token);
   }
 }
@@ -426,6 +487,11 @@ function wgCommands(current, desired, iface) {
   }
   return out;
 }
+
+/** Tunnel mode: inner address → endpoint id, as of the last applied reconcile.
+ * Empty until the first one, so nothing is attributed before the gateway knows
+ * who holds what. @type {Map<string, number>} */
+let peerIndex = new Map();
 
 /**
  * One reconcile pass. Resolves TRUE when the server answered with a peer list
@@ -478,6 +544,15 @@ async function reconcilePeers() {
       log(`wg ${argv.join(' ')} failed:`, e.message);
     }
   }
+  /* The attribution map follows the interface, so it is swapped AFTER the wg
+   * calls rather than before. In the instant between, a packet from a peer this
+   * pass just added resolves through the OLD map — to nobody, or to an endpoint
+   * the server will no longer match — and is dropped. The other order would
+   * resolve a packet from a peer this pass is about to REMOVE through the new
+   * map, i.e. to whoever its address now belongs to. Dropping is the safe
+   * mistake. */
+  peerIndex = new Map(peers.filter((p) => p && p.ip && p.endpointId !== undefined)
+    .map((p) => [p.ip, p.endpointId]));
   if (changed) log(`tunnel peers reconciled: ${peers.length} configured, ${changed} changed`);
   return true;
 }
@@ -735,7 +810,13 @@ async function main() {
      * enabled switch are the server's business on every batch. */
     if (!TUNNEL) {
       for (const st of streams.values()) {
-        if (st.polledAt && t - st.polledAt < POLL_MS) { /* fresh */ } else due.push(st);
+        if (st.polledAt && t - st.polledAt < POLL_MS) continue;             // fresh
+        // A gateway asks about a tenant only while it holds lines for it: a
+        // token nobody sends on any more is not worth a request every few
+        // minutes for as long as the process lives. The single collector keeps
+        // polling regardless — that is how it hears about its own settings.
+        if (GATEWAY && st.polledAt && !st.queue.length) continue;
+        due.push(st);
       }
     }
     // A tenant seen for the first time has no configuration yet, so its prefix

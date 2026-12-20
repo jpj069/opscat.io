@@ -393,8 +393,6 @@ router.post('/oauth/token', async (req, res) => {
   }
 
   if (b.grant_type === 'refresh_token') {
-    const out = await oauth.consumeRefresh(b.refresh_token, clientId);
-    if (out.error) return res.status(400).json({ error: out.error });
     // A membership revoked since the last refresh ends the grant. Parenthesised:
     // `!Promise` is `false`, so a lost await here would keep refreshing tokens
     // for somebody who was removed from the organization — and would do it
@@ -404,16 +402,23 @@ router.post('/oauth/token', async (req, res) => {
     // so the test is "does this grant still reach anything?" rather than "is the
     // primary org still mine?". Empty means the connection can do nothing at
     // all, and a grant that can do nothing should not keep refreshing.
-    const stillMine = await oauth.resolveOrgs(out.row.user_id, out.row);
-    if (!stillMine.length) {
-      await oauth.revokeGrant(clientId, out.row.user_id, out.row.org_id);
-      return res.status(400).json({ error: 'invalid_grant', error_description: 'Membership revoked' });
+    // It runs inside the rotation's transaction (lib/oauth.js § rotateRefresh),
+    // after the token checks, so a refused refresh issues nothing.
+    const out = await oauth.rotateRefresh(b.refresh_token, clientId, {
+      stillAllowed: async (row) => (await oauth.resolveOrgs(row.user_id, row)).length > 0,
+    });
+    if (out.reuse) {
+      // Outside the transaction on purpose (CLAUDE.md § audit): the revocation
+      // has committed by now, and this row describes a fact rather than joining it.
+      // The token itself never reaches the trail — the grant id names the family.
+      sec.audit(out.row.user_id, 'mcp.refresh_reuse',
+        `client=${clientId} grant=${out.row.grant_id} revoked=${out.revoked}`, out.row.org_id);
     }
-    return res.json(await oauth.issueTokens({
-      clientId, userId: out.row.user_id, orgId: out.row.org_id,
-      orgScope: out.row.org_scope, orgIds: oauth.grantOrgs(out.row).ids,
-      scopes: out.row.scopes, resource: out.row.resource,
-    }));
+    if (out.error) {
+      return res.status(400).json(out.error_description
+        ? { error: out.error, error_description: out.error_description } : { error: out.error });
+    }
+    return res.json(out.tokens);
   }
 
   res.status(400).json({ error: 'unsupported_grant_type' });
@@ -421,6 +426,9 @@ router.post('/oauth/token', async (req, res) => {
 
 // RFC 7009 — always 200, so probing reveals nothing about token validity.
 router.post('/oauth/revoke', async (req, res) => {
+  // Unauthenticated by design (RFC 7009 for a public client) and it hashes and
+  // looks up whatever it is handed, so it shares the token endpoint's limit.
+  if (!tokenLimiter.allow(sec.clientIp(req))) return httpError(res, 429, 'rate limit exceeded');
   await oauth.revokeToken((req.body || {}).token);
   res.status(200).json({ ok: true });
 });

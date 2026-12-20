@@ -58,7 +58,8 @@ deployments.
   and refuses to register a phone; set, the relay sees each alert's title and record label.
 - **Enterprise Edition** — `server/src/ee/**`, the super-admin / billing / oauth /
   self-service-org (`routes/orgs.js`) routes, and the managed sensor fleet (superadmin
-  fleet console + platform credentials). BYO-cloud provisioning (`server/src/providers/`,
+  fleet console + platform credentials). `server/e2e-signup.js` (the signup-approval
+  harness) drives exactly those routes, so it is private with them. BYO-cloud provisioning (`server/src/providers/`,
   cloud credentials, the wizard) is Apache-2.0 core.
   On the **frontend**, the cloud-only UI is swapped for stubs at publish time so no
   cloud-feature source ships into the Apache-2.0 core: the super-admin console

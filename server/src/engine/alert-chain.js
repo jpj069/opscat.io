@@ -85,6 +85,8 @@ const q = {
     WHERE r.user_id = ? AND r.urgency = ? ORDER BY r.delay_m, r.id`),
   method: store.prepare('SELECT * FROM contact_methods WHERE id = ? AND user_id = ?'),
   user: store.prepare('SELECT id, name, email, color FROM users WHERE id = ? AND active = 1'),
+  memberOf: store.prepare(`SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id
+    WHERE m.user_id = ? AND m.org_id = ? AND u.active = 1`),
   member: store.prepare(`SELECT u.id, u.name, u.email, u.color FROM memberships m JOIN users u ON u.id = m.user_id
     WHERE m.user_id = ? AND m.org_id = ? AND u.active = 1`),
   teamMembers: store.prepare(`SELECT u.id, u.name, u.email, u.color FROM team_members tm
@@ -555,6 +557,11 @@ async function tokenInfo(token) {
   if (!row) return null;
   const alert = await q.alert.get(row.alert_id);
   if (!alert) return null;
+  // The link went to somebody who was on call for this organization THEN. Taken
+  // out of it since (or deactivated), they are a stranger holding a link that
+  // silences its alerts — for as long as the token lives. Answered as an
+  // unknown link everywhere a token is read: the page, the POST, the call flow.
+  if (!(await q.memberOf.get(row.user_id, alert.org_id))) return null;
   const subject = await subjectOf(alert.org_id, alert.subject_kind, alert.subject_id);
   const user = await q.user.get(row.user_id);
   return {

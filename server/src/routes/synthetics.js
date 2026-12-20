@@ -285,16 +285,6 @@ function cleanAssertions(a) {
   return Object.keys(out).length ? JSON.stringify(out) : null;
 }
 
-// Everything this org can actually run a check from RIGHT NOW: what it owns,
-// plus the managed locations it has booked. Deliberately narrower than the
-// /locations list, which also returns unbooked managed locations (flagged) so
-// the UI can offer them.
-const runnableLocations = q.prepare(`SELECT l.id FROM synthetic_locations l
-  WHERE l.active = 1 AND (l.org_id = ?
-    OR (l.kind = 'managed' AND l.visible = 1
-        AND EXISTS (SELECT 1 FROM org_location_access a
-                     WHERE a.org_id = ? AND a.location_id = l.id)))`);
-
 // Validate + persist the check→location assignment. Only accessible locations
 // are accepted; `undefined` means "do not touch" (PATCH partial semantics).
 //
@@ -305,10 +295,15 @@ const runnableLocations = q.prepare(`SELECT l.id FROM synthetic_locations l
 // costing money, and every uptime and latency series quietly gains a sampler,
 // with nobody having clicked anything. Migration 034 backfills the checks that
 // predate this.
-async function setCheckLocations(req, checkId, locationIds) {
+//
+// `privateTarget`: the check's target is a literal private address. "All
+// agents" then means all agents that MAY run it — the org's own, not a managed
+// one (ours, shared, public internet only). An explicit pin of a managed
+// location is refused by the caller with a 400 before this runs.
+async function setCheckLocations(req, checkId, locationIds, privateTarget = false) {
   if (!Array.isArray(locationIds)) return;
   if (!locationIds.length) {
-    locationIds = (await runnableLocations.all(req.orgId, req.orgId)).map((r) => r.id);
+    locationIds = await synthEngine.runnableLocationIds(req.orgId, { privateTarget });
   }
   await q.prepare('DELETE FROM check_locations WHERE check_id = ?').run(checkId);
   const ins = q.prepare('INSERT INTO check_locations (check_id, location_id) VALUES (?, ?) ON CONFLICT DO NOTHING');
@@ -320,6 +315,20 @@ async function setCheckLocations(req, checkId, locationIds) {
     if (id && (await accessibleLocation(req, id))) await ins.run(checkId, id);
   }
 }
+
+// Does this list name a MANAGED location? A loop with an await per id rather
+// than a predicate: `ids.some(async …)` is a Promise per element, a Promise is
+// truthy, and the guard would refuse everything — or, inverted, nothing.
+const isManagedLoc = q.prepare("SELECT 1 x FROM synthetic_locations WHERE id = ? AND kind = 'managed'");
+async function namesManaged(ids) {
+  for (const raw of (Array.isArray(ids) ? ids : []).slice(0, 200)) {
+    const id = clampInt(raw, 1, 1e9, 0);
+    if (id && (await isManagedLoc.get(id))) return true;
+  }
+  return false;
+}
+const MANAGED_PRIVATE = 'a managed Sensor Agent may not probe a private address — '
+  + 'assign this check to one of your own Sensor Agents';
 
 router.get('/checks', async (req, res) => {
   const checks = await q.prepare('SELECT * FROM synthetic_checks WHERE org_id = ? ORDER BY id')
@@ -358,6 +367,12 @@ router.post('/checks', sec.requireRole('lead'), async (req, res) => {
   // parses (it asks util.httpTarget the same question), so the fallback is for
   // the non-http types, which are stored as typed.
   const canonical = type === 'http' ? httpTarget(target) : target;
+  // A managed Sensor Agent runs in OUR cloud account for every tenant who booked
+  // it; pointed at 10.x or 169.254.169.254 it is a way into that account. The
+  // literal is refused here, where the person who chose the location is; a NAME
+  // that resolves privately is refused by the agent itself at connect time.
+  const privateTarget = synthEngine.privateTargetLiteral(type, canonical);
+  if (privateTarget && (await namesManaged(locationIds))) return httpError(res, 400, MANAGED_PRIVATE);
   let ua = null;
   try { ua = type === 'http' ? validateUserAgent(userAgent) : null; }
   catch (e) { return httpError(res, 400, e.message); }
@@ -381,7 +396,7 @@ router.post('/checks', sec.requireRole('lead'), async (req, res) => {
   // `RETURNING id` from the same statement that did the insert, not
   // lastInsertRowid: the shim refuses that on both engines, and "a number came
   // back" is not the same claim as "this is the row that was written".
-  await setCheckLocations(req, r.id, locationIds);
+  await setCheckLocations(req, r.id, locationIds, privateTarget);
   sec.audit(req.user.id, 'check_create', `${type} ${canonical}`, req.orgId);
   // Run it once before answering, so the row the operator lands on carries a
   // verdict instead of an empty bar. Awaited rather than fired and forgotten:
@@ -411,6 +426,18 @@ router.patch('/checks/:id', sec.requireRole('lead'), async (req, res) => {
     if (tErr) return httpError(res, 400, tErr);
     targetPatch = c.type === 'http' ? httpTarget(b.target) : b.target;
   }
+  // The edit path is the same door as create, twice over: a new private target
+  // on a check that already runs on a managed location, and a managed location
+  // added to a check whose target is private. Only when this PATCH touches the
+  // target or the locations — refusing an unrelated edit (say, disabling the
+  // check) because of a row that predates the rule would lock it in place.
+  const privateTarget = synthEngine.privateTargetLiteral(c.type, targetPatch == null ? c.target : targetPatch);
+  if (privateTarget && (targetPatch != null || b.locationIds !== undefined)) {
+    const pins = b.locationIds !== undefined ? b.locationIds
+      : (await q.prepare('SELECT location_id FROM check_locations WHERE check_id = ?').all(c.id))
+        .map((r) => r.location_id);
+    if (await namesManaged(pins)) return httpError(res, 400, MANAGED_PRIVATE);
+  }
   let uaPatch = null;
   try { uaPatch = b.userAgent !== undefined ? validateUserAgent(b.userAgent) : null; }
   catch (e) { return httpError(res, 400, e.message); }
@@ -426,7 +453,7 @@ router.patch('/checks/:id', sec.requireRole('lead'), async (req, res) => {
       b.assertions !== undefined && c.type === 'http' ? 1 : 0, cleanAssertions(b.assertions),
       b.userAgent !== undefined && c.type === 'http' ? 1 : 0, uaPatch,
       c.id, req.orgId);
-  if (b.locationIds !== undefined) await setCheckLocations(req, c.id, b.locationIds);
+  if (b.locationIds !== undefined) await setCheckLocations(req, c.id, b.locationIds, privateTarget);
   sec.audit(req.user.id, 'check_update', `check ${c.id}`, req.orgId);
   res.json({ ok: true });
 });
@@ -547,7 +574,13 @@ router.get('/results/route', async (req, res) => {
   res.json({ ts: row.ts, target: row.target, meta: row.meta ? JSON.parse(row.meta) : null });
 });
 
+/* "Run all checks now". Every check is an outbound request — on managed
+ * locations from OUR nodes — so it has a ceiling per organization, shared with
+ * the MCP tool that does the same thing (engine/synthetics.js). */
 router.post('/run', (req, res) => {
+  if (!synthEngine.runAllAllowed(req.orgId)) {
+    return httpError(res, 429, 'checks were just run — they also run on their own schedule');
+  }
   synthEngine.runAllNow(req.orgId)
     .then((results) => res.json({ ran: results.length, results }))
     .catch((e) => httpError(res, 500, e.message));

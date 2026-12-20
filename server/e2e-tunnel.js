@@ -69,7 +69,7 @@ require('./src/index.js'); // boots the app on :3173
 
 const { addMembership } = require('./src/db');
 const q = require('./src/db/shim');
-const { hashPassword, now, newId } = require('./src/util');
+const { hashPassword, now, newId, DEFAULT_ORG_ID } = require('./src/util');
 const logStore = require('./src/db/log-store');
 const wgLib = require('./src/lib/wireguard');
 
@@ -140,6 +140,17 @@ async function asGateway(method, p, body, key = GW_KEY) {
   });
   return { status: r.status, j: await r.json().catch(() => null) };
 }
+/* Rests are stamped by a trigger on the database's clock, so "time passes" is
+ * an UPDATE that moves every stamp back — the same thing a clock seam did when
+ * the rests lived in the route's memory. */
+const ageRests = (ms) => q.prepare('UPDATE tunnel_released_ips SET released_at = released_at - ?').run(ms);
+/* Resting NOW, i.e. inside the window — not merely "has a row". Rows outlive
+ * their window (the allocator filters by age), and an address this file
+ * released and aged earlier still has one; asking only for the row made two of
+ * the checks below pass against a trigger that wrote nothing. Measured. */
+const isResting = async (ip) => !!(await q.prepare(`SELECT 1 FROM tunnel_released_ips
+  WHERE ip = ? AND released_at > (extract(epoch FROM clock_timestamp()) * 1000)::bigint - ?`)
+  .get(ip, 30 * 60 * 1000));
 const linesWith = async (orgId, term) => (await logStore.search({
   orgId, since: 0, until: now() + 60000, term, limit: 50,
 })).length;
@@ -271,17 +282,170 @@ function sendUdp(from, host, msg) {
   chk('a third takes 127.0.0.4', third.j.tunnelIp === '127.0.0.4', third.j.tunnelIp);
   chk('a fourth takes 127.0.0.5', fourth.j.tunnelIp === '127.0.0.5', fourth.j.tunnelIp);
   await call(acme, 'DELETE', `/api/syslog/endpoints/${third.j.id}`);
+  /* ...but not straight away. The gateway learns that an endpoint is gone only
+   * at its next poll; until then the deleted endpoint's peer still sends from
+   * that address, and everything arriving here is attributed BY the address.
+   * Reallocated at once, the old peer's lines became the next organization's. */
+  const resting = await mk(globex, 'Globex too soon', { peerPublicKey: peerKey() });
+  chk('a just-released address is NOT handed to the next endpoint',
+    resting.j.tunnelIp === '127.0.0.6', resting.j.tunnelIp);
+  chk('...and the rest is written down, so a restart inside the window keeps it',
+    await isResting('127.0.0.4'));
+  await ageRests(29 * 60 * 1000);
+  const stillResting = await mk(globex, 'Globex still too soon', { peerPublicKey: peerKey() });
+  chk('...nor one minute before the rest is over', stillResting.j.tunnelIp === '127.0.0.7', stillResting.j.tunnelIp);
+  await ageRests(2 * 60 * 1000);
   const fifth = await mk(acme, 'Acme DR again', { peerPublicKey: peerKey() });
-  chk('a released address is REUSED rather than the pool marching upwards',
+  chk('a released address is REUSED once it has rested, rather than the pool marching upwards',
     fifth.j.tunnelIp === '127.0.0.4', fifth.j.tunnelIp);
-  await call(acme, 'DELETE', `/api/syslog/endpoints/${fourth.j.id}`);
-  await call(acme, 'DELETE', `/api/syslog/endpoints/${fifth.j.id}`);
+  for (const gone of [fourth, fifth, resting, stillResting]) {
+    // eslint-disable-next-line no-await-in-loop
+    await call(gone === resting || gone === stillResting ? globex : acme, 'DELETE', `/api/syslog/endpoints/${gone.j.id}`);
+  }
+  await ageRests(31 * 60 * 1000);
+
+  /* One key, one endpoint, anywhere on the instance. The gateway keys its
+   * interface by public key, so a second endpoint naming the same key REPLACES
+   * the first one's allowed address — and a public key is public: registering
+   * somebody else's was a way to take their tunnel down. */
+  const countEndpoints = async () => Number((await q.prepare('SELECT COUNT(*) c FROM syslog_endpoints').get()).c);
+  const countKeys = async () => Number((await q.prepare('SELECT COUNT(*) c FROM api_keys').get()).c);
+  const beforeDup = await countEndpoints();
+  const keysBeforeDup = await countKeys();
+  /* Refused by the UNIQUE index alone (there is no read before the write any
+   * more), so this sequential request drives exactly the path two concurrent
+   * ones would: a 23505 inside the create transaction, which must come back a
+   * 409 rather than a 500 — and must take the key minted a line earlier with it. */
+  const stolen = await mk(globex, 'Globex with Acme key', { peerPublicKey: aKey });
+  chk('a WireGuard key that is already registered is refused, across organizations',
+    stolen.status === 409, `${stolen.status} ${JSON.stringify(stolen.j)}`);
+  chk('...and no endpoint was written', (await countEndpoints()) === beforeDup);
+  chk('...and no key for one: the mint rolled back with the refused insert',
+    (await countKeys()) === keysBeforeDup, `${keysBeforeDup} -> ${await countKeys()}`);
+  const swapped = await call(globex, 'PATCH', `/api/syslog/endpoints/${g.j.id}`, { peerPublicKey: aKey });
+  chk('...nor can an existing endpoint be re-keyed onto it', swapped.status === 409, String(swapped.status));
+  chk('...the owner re-sending its own key is an ordinary update',
+    (await call(acme, 'PATCH', `/api/syslog/endpoints/${a.j.id}`, { peerPublicKey: aKey })).status === 200);
 
   // A rename must not move the address: the customer's config file pins it.
   await call(acme, 'PATCH', `/api/syslog/endpoints/${a.j.id}`, { name: 'Acme HQ renamed' });
   const afterRename = (await call(acme, 'GET', '/api/syslog/endpoints')).j.find((x) => x.id === a.j.id);
   chk('a rename leaves the inner address alone', afterRename.tunnelIp === '127.0.0.2');
   chk('...and the peer key', afterRename.peerPublicKey === aKey);
+  /* The rest is a trigger on EVERY update of the table, so it has to tell an
+   * update that moves an address from one that does not. */
+  chk('...and an update that leaves the address alone rests nothing', !(await isResting('127.0.0.2')));
+
+  // ── 2b. an ORGANIZATION deleted rests its addresses too ──────────────────
+  /* The release nobody's route sees. Deleting an organization cascades its
+   * endpoints away inside Postgres; no application code runs for them, so the
+   * rest the endpoint DELETE route used to write was simply never written, and
+   * the addresses went straight back into the pool while the gateway still had
+   * the old peers configured — the deleted customer's relay writing into
+   * whichever organization got the address next. The rest is a trigger now,
+   * and each path below is asked the same three questions: the address rests,
+   * the next endpoint does NOT get it, and it comes back once the rest is over. */
+  const restCase = async (label, orgName, del) => {
+    const ORG = await mkOrg(orgName, 'pro');
+    const sess = await login(await mkUser(`lead@${orgName.toLowerCase()}.test`, 'lead', ORG));
+    const ep = await mk(sess, `${orgName} site`, { peerPublicKey: peerKey() });
+    const ip = ep.j && ep.j.tunnelIp;
+    await del(ORG);
+    const left = Number((await q.prepare('SELECT COUNT(*) c FROM syslog_endpoints WHERE org_id = ?').get(ORG)).c);
+    chk(`${label}: the organization's tunnel endpoint is gone with it`, !!ip && left === 0, `${ip} ${left}`);
+    chk(`${label}: ...and its address rests`, !!ip && await isResting(ip));
+    const next = await mk(globex, `Globex after ${label}`, { peerPublicKey: peerKey() });
+    chk(`${label}: ...so the next endpoint, in another organization, does NOT get it`,
+      next.status === 200 && next.j.tunnelIp !== ip, `${next.status} ${next.j && next.j.tunnelIp} vs ${ip}`);
+    await ageRests(31 * 60 * 1000);
+    const later = await mk(globex, `Globex later ${label}`, { peerPublicKey: peerKey() });
+    chk(`${label}: ...and does once the rest is over`, later.j.tunnelIp === ip, `${later.j.tunnelIp} vs ${ip}`);
+    for (const x of [next, later]) {
+      // eslint-disable-next-line no-await-in-loop
+      await call(globex, 'DELETE', `/api/syslog/endpoints/${x.j.id}`);
+    }
+    await ageRests(31 * 60 * 1000);
+  };
+  /* The platform console's delete is a private (EE) route; the community build
+   * has no such page, and says so rather than skipping in silence. */
+  if (fs.existsSync(path.join(__dirname, 'src', 'routes', 'superadmin.js'))) {
+    const PLATFORM_ADMIN = 'platform@tunnel.test';
+    {
+      const { salt, hash } = hashPassword(PASS);
+      const uid = newId();
+      await q.prepare(`INSERT INTO users (id, org_id, email, name, role, is_super_admin, pass_salt, pass_hash,
+          color, active, must_change_password, created_at)
+        VALUES (?, ?, ?, 'platform', 'admin', 1, ?, ?, '#388bfd', 1, 0, ?)`)
+        .run(uid, DEFAULT_ORG_ID, PLATFORM_ADMIN, salt, hash, now());
+      await addMembership(uid, DEFAULT_ORG_ID, 'admin');
+    }
+    const platform = await login(PLATFORM_ADMIN);
+    await restCase('platform console delete', 'DoomedTun', async (orgId) => {
+      const r = await call(platform, 'DELETE', `/api/superadmin/orgs/${orgId}`);
+      chk('the platform console deletes the organization', r.status === 200, `${r.status} ${JSON.stringify(r.j)}`);
+    });
+  } else {
+    console.log('!! e2e-tunnel: no src/routes/superadmin.js (community build) — the platform '
+      + 'console delete was not driven; the raw cascade below still is');
+  }
+  /* And with no application code at all: the property is "any cascade", so the
+   * last proof is a DELETE no route of ours has ever seen. */
+  await restCase('a raw cascade', 'VanishedTun', async (orgId) => {
+    await q.prepare('DELETE FROM organizations WHERE id = ?').run(orgId);
+  });
+  {
+    const moved = await mk(globex, 'Globex moved', { peerPublicKey: peerKey() });
+    await q.prepare('UPDATE syslog_endpoints SET tunnel_ip = NULL WHERE id = ?').run(moved.j.id);
+    chk('an address taken off an endpoint by ANY write rests too', await isResting(moved.j.tunnelIp));
+    await call(globex, 'DELETE', `/api/syslog/endpoints/${moved.j.id}`);
+    await ageRests(31 * 60 * 1000);
+  }
+
+  // ── 2c. migration 045, against the database that already exists ─────────
+  /* A fresh database gets the UNIQUE from schema.sql and never runs 045, so no
+   * other harness would execute the file production runs at boot. It is driven
+   * here against the OLD world: no constraint, two endpoints sharing a key, and
+   * the rests still in the settings row they used to live in. Failing in there
+   * is a boot loop, so it has to resolve duplicates rather than refuse them. */
+  const MIG45 = fs.readFileSync(path.join(__dirname, 'src', 'migrations', '045-tunnel-identity.sql'), 'utf8');
+  await q.exec('ALTER TABLE syslog_endpoints DROP CONSTRAINT IF EXISTS syslog_endpoints_peer_pubkey_key');
+  const dupKey = peerKey();
+  const insEp = q.prepare(`INSERT INTO syslog_endpoints
+    (org_id, name, mode, peer_pubkey, tunnel_ip, enabled, created_at) VALUES (?, ?, 'tunnel', ?, ?, 1, ?)`);
+  const olderId = await insEp.insert(ACME, 'Acme original', dupKey, '127.0.0.200', now());
+  const newerId = await insEp.insert(GLOBEX, 'Globex copy', dupKey, '127.0.0.201', now());
+  const putReleasedRow = (v) => q.prepare(`INSERT INTO settings (key, value) VALUES ('tunnel_released_ips', ?)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`).run(v);
+  const releasedRow = async () => !!(await q.prepare(
+    "SELECT 1 FROM settings WHERE key = 'tunnel_released_ips'").get());
+  await putReleasedRow(JSON.stringify({ '127.0.0.210': Date.now() }));
+  let mig45Err = null;
+  try { await q.withTx(async () => { await q.exec(MIG45); }); } catch (e) { mig45Err = e; }
+  chk('migration 045 applies to a database whose endpoints already share a key',
+    mig45Err === null, String(mig45Err));
+  const keyOf = async (id) => (await q.prepare('SELECT peer_pubkey FROM syslog_endpoints WHERE id = ?').get(id)).peer_pubkey;
+  const clearedRows = async (orgId) => Number((await q.prepare(`SELECT COUNT(*) c FROM audit_log
+    WHERE org_id = ? AND action = 'syslog_endpoint_peer_key_cleared'`).get(orgId)).c);
+  chk('...the endpoint that registered the key FIRST keeps it', (await keyOf(olderId)) === dupKey);
+  chk('...the later one loses it', (await keyOf(newerId)) === null);
+  chk('...and its organization is told so, in its own audit trail', (await clearedRows(GLOBEX)) === 1);
+  chk('...while the keeper\'s organization gets no such row', (await clearedRows(ACME)) === 0);
+  chk('the unique index exists afterwards', !!(await q.prepare(
+    "SELECT 1 FROM pg_indexes WHERE indexname = 'idx_syslog_peer_pubkey'").get()));
+  chk('the rests the old settings row held are carried over', await isResting('127.0.0.210'));
+  chk('...and the settings row is gone', !(await releasedRow()));
+  const keysBeforeIdx = await countKeys();
+  const dupAfter = await mk(globex, 'Globex dup after 045', { peerPublicKey: dupKey });
+  chk('on a migrated database the INDEX refuses a taken key as a 409 too',
+    dupAfter.status === 409, `${dupAfter.status} ${JSON.stringify(dupAfter.j)}`);
+  chk('...and writes no key', (await countKeys()) === keysBeforeIdx);
+  await putReleasedRow('{not json');
+  let mig45Again = null;
+  try { await q.withTx(async () => { await q.exec(MIG45); }); } catch (e) { mig45Again = e; }
+  chk('an unreadable settings row costs its rests, never the boot (and the file applies twice)',
+    mig45Again === null, String(mig45Again));
+  chk('...and the unreadable row is gone too', !(await releasedRow()));
+  await q.prepare('DELETE FROM syslog_endpoints WHERE id IN (?, ?)').run(olderId, newerId);
 
   // ── 3. the snippets carry no credential of ours ──────────────────────────
   const s = a.j.snippets;
@@ -417,6 +581,73 @@ function sendUdp(from, host, msg) {
   await untilAsync(async () => (await linesWith(GLOBEX, 'after re-enable marker')) > 0, 10000);
   chk('...and the line lands', (await linesWith(GLOBEX, 'after re-enable marker')) === 1);
 
+  // ── 8b. a line is attributed by the peer list it ARRIVED under ───────────
+  /* The gateway buffers. A line that arrives, sits in the queue (an outage, a
+   * disabled endpoint backing off), and is shipped after a reconcile that gave
+   * its address to ANOTHER organization used to be resolved at ship time — i.e.
+   * written into the new holder's logs. Now the gateway resolves the address to
+   * its endpoint when the line ARRIVES, queues per address-and-endpoint, and the
+   * server refuses a batch whose endpoint no longer holds the address.
+   *
+   * "The original organization" cannot have it either, and that is not a gap:
+   * an address only moves once its endpoint is DELETED (and rested), and a
+   * deleted endpoint's credential is revoked on every path — a collector's
+   * queued lines get a 401 for exactly this. So the claim is the absence in the
+   * new holder, the new holder's own lines still landing beside it, and a
+   * gateway that survives saying so. */
+  const oldKey = peerKey();
+  const oldEp = await mk(acme, 'Acme moving site', { peerPublicKey: oldKey });
+  const X = oldEp.j.tunnelIp;
+  chk('8b: the soon-to-move address is allocated', typeof X === 'string', JSON.stringify(oldEp.j));
+  const applied = (key) => wgRan().some((l) => l === `set opscat peer ${key} allowed-ips ${X}/32`);
+  chk('8b: ...and the gateway configures its peer', !!(await untilAsync(async () => applied(oldKey), 10000)));
+  // Disabled, so its line is HELD: the gateway gets a 403 and backs off with it.
+  await call(acme, 'PATCH', `/api/syslog/endpoints/${oldEp.j.id}`, { enabled: false });
+  await sendUdp(X, 'moving-dev', 'buffered before reconcile marker');
+  await sleep(800);
+  await call(acme, 'DELETE', `/api/syslog/endpoints/${oldEp.j.id}`);
+  await ageRests(31 * 60 * 1000);
+  const newKey = peerKey();
+  const newEp = await mk(globex, 'Globex inherits the address', { peerPublicKey: newKey });
+  chk('8b: the address is given to another organization', newEp.j.tunnelIp === X, `${newEp.j.tunnelIp} vs ${X}`);
+  chk('8b: ...and the gateway reconciles onto the new peer',
+    !!(await untilAsync(async () => applied(newKey), 10000)));
+  await sendUdp(X, 'new-dev', 'sent after reconcile marker');
+  const parked = await untilAsync(async () => /refused — ignoring it/.test(tun.out.text)
+    || (await linesWith(GLOBEX, 'buffered before reconcile marker')) > 0, 20000);
+  await untilAsync(async () => (await linesWith(GLOBEX, 'sent after reconcile marker')) > 0, 20000);
+  chk('8b: the held line was shipped, or refused, by now', !!parked, tun.out.text.slice(-600));
+  chk('8b: a line that arrived under the OLD holder is NOT written to the new one',
+    (await linesWith(GLOBEX, 'buffered before reconcile marker')) === 0);
+  chk('8b: ...nor anywhere else', (await linesWith(ACME, 'buffered before reconcile marker')) === 0);
+  chk('8b: the new holder\'s own line, from the same address, lands',
+    (await linesWith(GLOBEX, 'sent after reconcile marker')) === 1);
+  /* A 404 from the server used to run the COLLECTOR's answer to a refused key —
+   * exit — so one stale peer restarted the process carrying every tunnel. */
+  chk('8b: the gateway is still running after the refusal', tun.out.code === null, tun.out.text.slice(-400));
+  await sendUdp(X, 'new-dev', 'after the refusal marker');
+  chk('8b: ...and the parked stale queue does not park the new holder',
+    !!(await untilAsync(async () => (await linesWith(GLOBEX, 'after the refusal marker')) > 0, 10000)));
+  /* An address the gateway's peer list does not name has no endpoint to belong
+   * to — it used to be shipped anyway and resolved by whatever held it at ship
+   * time. Counted as unattributed, and never sent. */
+  await sendUdp('127.0.0.250', 'nobody', 'unknown address marker');
+  chk('8b: a line from an address no peer holds is dropped at the gateway, and SAID so',
+    !!(await untilAsync(async () => /gateway: [1-9]\d* messages without a usable source address/.test(tun.out.text), 5000)),
+    tun.out.text.slice(-400));
+  chk('8b: ...and still the gateway runs', tun.out.code === null);
+  /* The server half on its own: a batch naming an endpoint that does not hold
+   * the address is refused even when the address IS held. */
+  const wrongHolder = await asGateway('POST', '/v1/tunnel/logs', { sourceIp: X, endpointId: Number(oldEp.j.id),
+    logs: [{ device: 'x', line: 'stale endpoint id marker', sev: 5 }] });
+  chk('a batch for an endpoint that no longer holds the address is a 404', wrongHolder.status === 404,
+    `${wrongHolder.status} ${JSON.stringify(wrongHolder.j)}`);
+  chk('...and writes nothing, to either organization',
+    (await linesWith(GLOBEX, 'stale endpoint id marker')) === 0 && (await linesWith(ACME, 'stale endpoint id marker')) === 0);
+  const rightHolder = await asGateway('POST', '/v1/tunnel/logs', { sourceIp: X, endpointId: Number(newEp.j.id),
+    logs: [{ device: 'x', line: 'right endpoint id marker', sev: 5 }] });
+  chk('...while the holder\'s own id is accepted', rightHolder.status === 200, String(rightHolder.status));
+
   tun.child.kill('SIGKILL');
 
   // ── 9. the four ways it must refuse to start ─────────────────────────────
@@ -469,7 +700,10 @@ function sendUdp(from, host, msg) {
     l === `set late0 peer ${lateKey} allowed-ips 127.0.0.9/32`), 5000);
   chk('once the server answers, the peer is applied WITHOUT waiting a full poll interval',
     !!lateApplied);
-  chk('...and the recovery is logged', /peer poll recovered/.test(late.out.text));
+  // Waited for, not read at once: the wg call above is seen through a file the
+  // stub writes DURING the pass, the log line through a pipe after it.
+  chk('...and the recovery is logged',
+    !!(await untilAsync(async () => /peer poll recovered/.test(late.out.text), 3000)));
   late.child.kill('SIGKILL');
   lateServer.close();
 

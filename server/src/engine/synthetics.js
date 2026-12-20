@@ -7,16 +7,20 @@ const dns = require('dns');
 const net = require('net');
 const tls = require('tls');
 const q = require('../db/shim');
+const { orgUsableSql } = require('../lib/org-state');
 const config = require('../config');
-const { now, DEFAULT_ORG_ID, httpTarget } = require('../util');
+const { now, DEFAULT_ORG_ID, httpTarget, RateLimiter } = require('../util');
 const pipeline = require('./pipeline');
-const { assertPublicHost } = require('../lib/ssrf');
+const { assertPublicHost, resolvePublic, guardedLookup, isPrivateAddress, request } = require('../lib/ssrf');
 const { resolveUserAgent } = require('../lib/useragent');
 const { getOrgSetting } = require('../db');
 
 const insResult = q.prepare(`INSERT INTO synthetic_results
   (check_id, location_id, ts, ok, latency_ms, meta) VALUES (?, ?, ?, ?, ?, ?)`);
-const getChecks = q.prepare('SELECT * FROM synthetic_checks WHERE enabled = 1');
+// Only for organizations that are usable (security.js): a suspended tenant's
+// checks are requests we would keep sending from our own address.
+const getChecks = q.prepare(`SELECT c.* FROM synthetic_checks c JOIN organizations o ON o.id = c.org_id
+  WHERE c.enabled = 1 AND ${orgUsableSql('o')}`);
 // check→location assignment: no rows = run everywhere (incl. this local probe)
 const assignedLocs = q.prepare('SELECT location_id FROM check_locations WHERE check_id = ?');
 // The empty set is a FALLBACK, not the way "all agents" is expressed. Since
@@ -138,12 +142,89 @@ function targetError(type, target) {
   return null;
 }
 
+/* Is this target a LITERAL private address — the one thing about a target that
+ * can be judged without asking DNS? Used where a check meets a MANAGED Sensor
+ * Agent (our cloud account, shared by every tenant who booked it): the route
+ * refuses the pin, the work list leaves the check out and the report path drops
+ * its results. A NAME that resolves into private space can only be judged where
+ * the connection is made — which is why the agent (0.8.0+) carries the same
+ * rule, and why this is defence in depth rather than the fix.
+ *
+ * The host goes through the WHATWG URL parser on purpose: `2130706433`,
+ * `0x7f.1` and `127.1` are all 127.0.0.1 to `ping` and to the socket, and the
+ * parser is what turns them into the dotted quad they really are. For dns the
+ * question is the RESOLVER after `@`, not the name being resolved. */
+/* "All agents" for a NEW check, as explicit location ids: what the org owns plus
+ * the managed locations it has booked — minus the managed ones when the target
+ * is a private literal (ours, shared, public internet only). ONE definition,
+ * because two callers create checks: the console route and the MCP tool. The
+ * tool used to write no rows at all, which `runsOnLocation()` reads as
+ * "anywhere": every booked managed node, and the route's private-target rule
+ * never asked. Deliberately narrower than /locations, which also lists
+ * unbooked managed locations so the UI can offer them. */
+const runnableLocationsStmt = q.prepare(`SELECT l.id, l.kind FROM synthetic_locations l
+  WHERE l.active = 1 AND (l.org_id = ?
+    OR (l.kind = 'managed' AND l.visible = 1
+        AND EXISTS (SELECT 1 FROM org_location_access a
+                     WHERE a.org_id = ? AND a.location_id = l.id)))`);
+async function runnableLocationIds(orgId, { privateTarget = false } = {}) {
+  return (await runnableLocationsStmt.all(orgId, orgId))
+    .filter((r) => !(privateTarget && r.kind === 'managed')).map((r) => r.id);
+}
+
+function privateTargetLiteral(type, target) {
+  const t = String(target == null ? '' : target).trim();
+  let host;
+  if (type === 'dns') {
+    const server = t.split('@')[1];
+    if (server === undefined) return false;
+    host = server.trim();
+  } else if (type === 'http') {
+    host = httpTarget(t);
+    if (!host) return false;
+  } else {
+    host = t.replace(/^[a-z]+:\/\//i, '').split('/')[0];
+  }
+  let hostname;
+  try {
+    hostname = new URL(/^https?:\/\//i.test(host) ? host : `http://${host}`).hostname;
+  } catch { return false; }
+  hostname = hostname.replace(/^\[|\]$/g, '');
+  return net.isIP(hostname) !== 0 && isPrivateAddress(hostname);
+}
+
 // SSRF guard: private / loopback / link-local space is refused so a probe cannot
 // be pointed at the cloud metadata endpoint (169.254.169.254), localhost, or a
 // neighbouring compose service. The implementation moved to lib/ssrf.js when the
 // automation and alert webhooks turned out to need the same guard — one copy,
 // re-exported here because vendor-feeds.js has imported it from this module
 // since it was written.
+
+/* icmp, traceroute and dns had NO address check until the 2026-12 review — the
+ * target went straight to `ping`, `traceroute` and a resolver, so a tenant could
+ * map the host's own network from inside it (which compose service answers,
+ * what the internal resolver knows). They are held to public space in the CLOUD
+ * edition, where there is a tenant boundary to defend.
+ *
+ * Not in the community edition, and deliberately: pinging a switch on the LAN is
+ * what a self-hoster installs this for, these three types have always allowed
+ * it, and the person who would be "attacking" is the admin of the box. (`http`
+ * and `tcp` have refused private space on every edition since they were written
+ * and keep doing so — that is history, not a second rule.)
+ *
+ * Read lazily: edition.js pulls in plans.js → db.js. */
+const mustBePublic = () => require('../edition').isCloud();
+
+// The ONE address a probe program is handed. The name is resolved here, checked,
+// and the ADDRESS goes on the command line — `ping name` would resolve it again,
+// in a program that checks nothing.
+async function probeAddress(host) {
+  return (await resolvePublic(host, !mustBePublic()))[0];
+}
+
+// How much of a response is read before the socket is dropped. The latency of an
+// http check has always included the download; it is bounded now.
+const HTTP_DRAIN_BYTES = 8 * 1024 * 1024;
 
 // Days until the server certificate expires (null when unknown/plain http).
 // rejectUnauthorized:false on purpose — an already-invalid chain should still
@@ -153,7 +234,8 @@ function certDaysLeft(host, port, timeoutMs) {
     let sock;
     const finish = (v) => { try { sock.destroy(); } catch { /* noop */ } resolve(v); };
     try {
-      sock = tls.connect({ host, port, servername: host, timeout: timeoutMs, rejectUnauthorized: false }, () => {
+      sock = tls.connect({ host, port, servername: host, timeout: timeoutMs, rejectUnauthorized: false,
+        lookup: guardedLookup() }, () => {
         const cert = sock.getPeerCertificate();
         if (!cert || !cert.valid_to) return finish(null);
         finish(Math.floor((Date.parse(cert.valid_to) - Date.now()) / 86400000));
@@ -207,22 +289,22 @@ async function checkHttp(check) {
     const parsed = new URL(url);   // httpTarget already proved this parses
     const host = parsed.hostname.replace(/^\[|\]$/g, '');
     await assertPublicHost(host);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), check.timeout_ms);
-    // redirect:'manual' so a 3xx into internal space is NOT followed; a redirect
-    // still counts as reachable (status < 400) which is the right health signal.
-    const resp = await fetch(url, {
-      signal: ctrl.signal, redirect: 'manual',
+    // One request, redirects NOT followed (a 3xx into internal space must not
+    // be; a redirect still counts as reachable, which is the right health
+    // signal) — and on a connection made to the address that was just checked
+    // (lib/ssrf.js § request), so a name that answers differently the second
+    // time has no second time.
+    const wantsBody = !!(assertions && (assertions.keyword || assertions.jsonPath));
+    const resp = await request(url, {
+      timeoutMs: check.timeout_ms,
+      maxBodyBytes: wantsBody ? 262144 : 0,   // only kept when an assertion reads it
+      maxDrainBytes: HTTP_DRAIN_BYTES,
       // check → org → ours (lib/useragent.js). getOrgSetting is SYNCHRONOUS and
       // answers from the boot cache; it must stay that way.
       headers: { 'User-Agent': resolveUserAgent(check.user_agent,
         getOrgSetting(check.org_id, 'synthetic_user_agent', '')) },
     });
-    // body only needed when assertions inspect it; otherwise just drain
-    const body = assertions && (assertions.keyword || assertions.jsonPath)
-      ? (await resp.text().catch(() => '')).slice(0, 262144)
-      : (await resp.arrayBuffer().catch(() => {}), '');
-    clearTimeout(timer);
+    const body = resp.text;
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     const meta = { status: resp.status };
     if (parsed.protocol === 'https:') {
@@ -239,16 +321,19 @@ async function checkHttp(check) {
     return { ok, latency: ms, meta };
   } catch (e) {
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
-    return { ok: false, latency: ms, meta: { error: String(e.cause?.code || e.message || e.name).slice(0, 100) } };
+    return { ok: false, latency: ms, meta: { error: String(e.code || e.message || e.name).slice(0, 100) } };
   }
 }
 
 async function checkIcmp(check) {
   const host = check.target.replace(/^https?:\/\//, '').split('/')[0];
   if (!isSafeTarget(host)) return { ok: false, latency: null, meta: { error: 'invalid target' } };
+  let addr;
+  try { addr = await probeAddress(host); }
+  catch (e) { return { ok: false, latency: null, meta: { error: String(e.code || e.message).slice(0, 100) } }; }
   const count = 5;
   const { stdout } = await run('ping', ['-n', '-q', '-c', String(count), '-i', '0.2',
-    '-W', String(Math.ceil(check.timeout_ms / 1000)), host], check.timeout_ms + 4000);
+    '-W', String(Math.ceil(check.timeout_ms / 1000)), addr.address], check.timeout_ms + 4000);
   const lossM = /(\d+(?:\.\d+)?)% packet loss/.exec(stdout);
   const rttM = /rtt [^=]*= ([\d.]+)\/([\d.]+)\/([\d.]+)\/([\d.]+)/.exec(stdout);
   const loss = lossM ? parseFloat(lossM[1]) : 100;
@@ -263,10 +348,27 @@ async function checkDns(check) {
   // target format: "name" or "name @ server"
   const [name, server] = check.target.split('@').map((s) => s.trim());
   const resolver = new dns.promises.Resolver({ timeout: check.timeout_ms, tries: 1 });
-  if (server) { try { resolver.setServers([server]); } catch { /* keep defaults */ } }
+  // `ownResolver` stays true when the query goes to OUR resolver — which, in a
+  // container, is the runtime's embedded one and knows every service on the
+  // compose network by name.
+  let ownResolver = true;
+  if (server) {
+    // setServers takes "ip", "ip:port" and "[v6]:port"; judge the address in all three.
+    const bare = server.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, '$1');
+    if (mustBePublic() && net.isIP(bare) && isPrivateAddress(bare)) {
+      return { ok: false, latency: null, meta: { error: 'the resolver is a private address' } };
+    }
+    try { resolver.setServers([server]); ownResolver = false; } catch { /* keep defaults */ }
+  }
   const started = process.hrtime.bigint();
   try {
     const addrs = await resolver.resolve4(name);
+    // An answer from our own resolver that points into private space is the
+    // host's network describing itself; it is not shown to a tenant.
+    if (mustBePublic() && ownResolver && addrs.some((a) => isPrivateAddress(a))) {
+      return { ok: false, latency: Number(process.hrtime.bigint() - started) / 1e6,
+        meta: { error: 'resolves to a private address' } };
+    }
     return { ok: addrs.length > 0, latency: Number(process.hrtime.bigint() - started) / 1e6,
       meta: { answers: addrs.slice(0, 4) } };
   } catch (e) {
@@ -282,21 +384,25 @@ async function checkTcp(check) {
   catch (e) { return { ok: false, latency: null, meta: { error: e.message.slice(0, 100) } }; }
   return new Promise((resolve) => {
     const started = process.hrtime.bigint();
-    const sock = net.connect({ host, port, timeout: check.timeout_ms });
+    // `lookup` is the resolution the socket itself uses — checked in place.
+    const sock = net.connect({ host, port, timeout: check.timeout_ms, lookup: guardedLookup() });
     const done = (ok, meta) => {
       sock.destroy();
       resolve({ ok, latency: Number(process.hrtime.bigint() - started) / 1e6, meta });
     };
     sock.on('connect', () => done(true, { port }));
     sock.on('timeout', () => done(false, { error: 'timeout' }));
-    sock.on('error', (e) => done(false, { error: e.code }));
+    sock.on('error', (e) => done(false, { error: e.code || String(e.message).slice(0, 100) }));
   });
 }
 
 async function checkTraceroute(check) {
   const host = check.target.replace(/^https?:\/\//, '').split('/')[0];
   if (!isSafeTarget(host)) return { ok: false, latency: null, meta: { error: 'invalid target' } };
-  const { stdout, err } = await run('traceroute', ['-n', '-q', '1', '-w', '1', '-m', '20', host], 30000);
+  let addr;
+  try { addr = await probeAddress(host); }
+  catch (e) { return { ok: false, latency: null, meta: { error: String(e.code || e.message).slice(0, 100) } }; }
+  const { stdout, err } = await run('traceroute', ['-n', '-q', '1', '-w', '1', '-m', '20', addr.address], 30000);
   if (err && !stdout) return { ok: false, latency: null, meta: { error: 'traceroute failed' } };
   const hops = [];
   for (const line of stdout.split('\n').slice(1)) {
@@ -405,6 +511,11 @@ async function runCheckOnce(checkId, orgId) {
   return res;
 }
 
+// How often one organization may ask for "run everything now" — through the
+// console or through MCP, which is why the limiter lives here and not in a route.
+const runAllLimiter = new RateLimiter({ perMinute: 4, burst: 2 });
+const runAllAllowed = (orgId) => runAllLimiter.allow(String(orgId));
+
 async function runAllNow(orgId = null) {
   const results = [];
   const checks = (await getChecks.all()).filter((c) => orgId == null || c.org_id === orgId);
@@ -445,5 +556,7 @@ function start() {
 }
 
 module.exports = {
-  start, runAllNow, runCheckOnce, recordResult, RUNNERS, assertPublicHost, targetError,
+  start, runAllNow, runAllAllowed, runCheckOnce, recordResult, RUNNERS, assertPublicHost, targetError,
+  privateTargetLiteral,
+  runnableLocationIds,
 };

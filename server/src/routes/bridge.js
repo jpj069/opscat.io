@@ -36,10 +36,13 @@ const sec = require('../security');
 const voice = require('../voice');
 const { now, isStr, optStr, clampInt, httpError, RateLimiter, isId } = require('../util');
 const { hub } = require('./ops'); // org-scoped SSE hub (module cache, no cycle)
+// The media-server half of close/remove (DeleteRoom, RemoveParticipant).
+const media = require('../lib/livekit-rooms');
 
 const router = express.Router();
 
 const GROUP_COLORS = ['#388bfd', '#a371f7', '#d29922', '#3fb950', '#f85149', '#8b949e'];
+const MAX_GROUPS = 20;
 
 const q = {
   incident: store.prepare('SELECT id, org_id, title, status FROM incidents WHERE id = ? AND org_id = ?'),
@@ -76,12 +79,15 @@ const q = {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
   feedAfter: store.prepare('SELECT * FROM bridge_feed WHERE room_id = ? AND id > ? ORDER BY id LIMIT ?'),
   feedTail: store.prepare('SELECT * FROM bridge_feed WHERE room_id = ? ORDER BY id DESC LIMIT ?'),
-  user: store.prepare('SELECT id, name, email FROM users WHERE id = ?'),
+  // active + is_super_admin: the webhook guard asks whether this person may
+  // still be in the room (see participant_joined below).
+  user: store.prepare('SELECT id, name, email, active, is_super_admin FROM users WHERE id = ?'),
+  member: store.prepare('SELECT 1 AS ok FROM memberships WHERE user_id = ? AND org_id = ?'),
   orgPlan: store.prepare('SELECT plan FROM organizations WHERE id = ?'),
 };
 
 const enabled = () => !!(config.livekit.url && config.livekit.apiKey && config.livekit.apiSecret);
-const roomName = (room) => `br-${room.org_id}-${room.id}`;
+const roomName = media.roomName;
 const displayName = (u) => (u && (u.name || u.email)) || 'someone';
 
 let _receiver = null;
@@ -183,6 +189,13 @@ router.post('/room/:id/close', sec.requireSession, gate, sec.requireRole('lead')
       body: `${displayName(req.user)} closed the Bridge` });
     sec.audit(req.user.id, 'bridge_close', `room ${room.id}`, req.orgId);
   }
+  // Closing the row ends nothing on the media server: whoever is connected
+  // stays connected until LiveKit is told. Sent on EVERY close, including a
+  // repeat on a room that is already closed — DeleteRoom on a deleted room is a
+  // harmless 404, and pressing Close again is then the retry a lead has when
+  // the first attempt could not reach the sidecar. Fire-and-forget: the answer
+  // below does not wait for, or depend on, LiveKit.
+  media.closeRoom(room);
   res.json({ ok: true });
 });
 
@@ -209,6 +222,9 @@ router.post('/room/:id/groups', sec.requireSession, gate, async (req, res) => {
   const name = req.body && req.body.name;
   if (!isStr(name, 60)) return httpError(res, 400, 'name required (max 60 chars)');
   const n = (await q.groupCount.get(room.id)).c;
+  // Every breakout is broadcast to the whole room on every change; without a
+  // ceiling one participant grows that message, and the table, without end.
+  if (n >= MAX_GROUPS) return httpError(res, 409, `a room holds at most ${MAX_GROUPS} breakouts`);
   const gid = await q.createGroup.insert(room.id, name.trim(), GROUP_COLORS[n % GROUP_COLORS.length], n, req.user.id, now());
   await feedItem(room, { userId: req.user.id, groupId: gid, kind: 'system',
     body: `Breakout ${name.trim()} created by ${displayName(req.user)}` });
@@ -226,6 +242,9 @@ router.patch('/room/:id/groups/:gid', sec.requireSession, gate, async (req, res)
   if (!optStr(name, 60)) return httpError(res, 400, 'invalid name');
   if (name && name.trim()) await q.renameGroup.run(name.trim(), group.id);
   if (closed === true && !group.closed_at) {
+    // Nothing goes to LiveKit here, on purpose: a breakout is a subscription
+    // group inside the bridge's ONE media room, not a room of its own. Its
+    // members drop to the lobby of the room they are still allowed in.
     await q.closeGroup.run(now(), group.id);
     await q.unassignGroup.run(room.id, group.id); // members fall back to the lobby
     await feedItem(room, { userId: req.user.id, kind: 'system',
@@ -276,6 +295,11 @@ router.get('/room/:id/feed', sec.requireSession, gate, async (req, res) => {
 // speaker's current group. index.js mounts express.raw for audio/* on
 // /api/room so req.body is the raw Buffer.
 const sttLimiter = new RateLimiter({ perMinute: 40, burst: 12 }); // per user+room
+// …and per organization, because the per-person bucket multiplies by however
+// many accounts and rooms an organization opens. On top of it sits a daily
+// allowance (plans.takePlatformStt) that applies only while the organization
+// transcribes on the PLATFORM's key: with its own key it spends its own money.
+const sttOrgLimiter = new RateLimiter({ perMinute: 300, burst: 100 });
 
 router.post('/room/:id/transcribe', sec.requireSession, gate, async (req, res) => {
   const room = await getRoom(req, res);
@@ -285,8 +309,11 @@ router.post('/room/:id/transcribe', sec.requireSession, gate, async (req, res) =
   if (!Buffer.isBuffer(req.body) || req.body.length < 1500) {
     return httpError(res, 400, 'audio chunk required');
   }
-  if (!sttLimiter.allow(`${room.id}:${req.user.id}`)) {
+  if (!sttLimiter.allow(`${room.id}:${req.user.id}`) || !sttOrgLimiter.allow(`o${room.org_id}`)) {
     return httpError(res, 429, 'rate limit exceeded');
+  }
+  if (voice.statusFor(room.org_id).effectiveSource === 'platform' && !plans.takePlatformStt(room.org_id).ok) {
+    return httpError(res, 429, 'daily transcription allowance reached — add your own speech-to-text key in Settings to continue');
   }
   let text;
   try {
@@ -334,6 +361,30 @@ router.post('/hooks/livekit', async (req, res) => {
   const identity = (ev.participant && ev.participant.identity) || '';
   const user = isId(identity) ? await q.user.get(identity) : null;
   const ts = now();
+
+  // The second line behind closeRoom/removeFrom*: a DeleteRoom or
+  // RemoveParticipant that never arrived (sidecar down past every retry, a
+  // restart mid-backoff), and — on self-hosted LiveKit, where RemoveParticipant
+  // does not revoke the token — a person rejoining with the token they still
+  // hold. Joining a CLOSED bridge recreates the LiveKit room (rooms are created
+  // on join), so it is deleted again; a person who may no longer be here is
+  // disconnected and NOT mirrored into presence or the feed. Same rule as
+  // requireSession: active account, and a membership in a usable organization
+  // — or a platform operator, who may act in any org without one. An identity
+  // that is not a user is refused too: OpsCat mints every token with the user's
+  // id, so a future bot or Egress participant needs an explicit allowance here.
+  if (ev.event === 'participant_joined') {
+    if (room.status !== 'open') {
+      media.closeRoom(room);
+      return res.json({ ok: true });
+    }
+    const allowed = !!user && !!user.active && (!!user.is_super_admin
+      || (!!(await q.member.get(user.id, room.org_id)) && !!(await sec.orgUsableById(room.org_id))));
+    if (!allowed) {
+      media.removeParticipant(room, identity);
+      return res.json({ ok: true });
+    }
+  }
 
   if (ev.event === 'participant_joined' && user) {
     const before = await q.getParticipant.get(room.id, user.id);

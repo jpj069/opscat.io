@@ -20,7 +20,7 @@ const { z } = require('zod');
 const { McpEventSchema, toMcpEvent } = require('../schemas/domain');
 const q = require('../db/shim');
 const logs = require('../db/log-store');   // log LINES may not be in `q` — see db/log-store.js
-const { now, isStr, clampInt, sha256, encrypt } = require('../util');
+const { now, isStr, clampInt, sha256, encrypt, httpTarget } = require('../util');
 const sec = require('../security');
 const config = require('../config');
 const tokens = require('../lib/tokens');   // credential namespace + mint(); see lib/tokens.js
@@ -969,7 +969,11 @@ const TOOLS = [
     // openWorldHint: this reaches out to third-party targets, not just our DB.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     handler: async (_a, p) => {
-      const results = await require('../engine/synthetics').runAllNow(p.orgId);
+      const synth = require('../engine/synthetics');
+      if (!synth.runAllAllowed(p.orgId)) {
+        return fail('Checks were just run for this organization. They also run on their own schedule — try again in a minute.');
+      }
+      const results = await synth.runAllNow(p.orgId);
       auditTool(p, 'synthetics_run', `${results.length} checks`);
       return ok({ ran: results.length, results: results.slice(0, 50) });
     },
@@ -1018,10 +1022,11 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     handler: async (a, p) => {
       if (!isStr(a.name, 100)) return fail('name required.');
-      // Agent name is globally UNIQUE (schema.sql: agents.name UNIQUE), so mirror
-      // the REST check that spans all orgs — an org-scoped check would pass and
-      // then the insert would trip the constraint with an opaque error.
-      if (await q.prepare('SELECT id FROM agents WHERE name = ?').get(a.name)) {
+      // An agent name is unique per ORGANIZATION (UNIQUE (org_id, name)). The
+      // lookup used to span all of them, from when the constraint did: it told
+      // one tenant which names another had taken, and refused a name that was
+      // free.
+      if (await q.prepare('SELECT id FROM agents WHERE org_id = ? AND name = ?').get(p.orgId, a.name)) {
         return fail(`An agent named "${a.name}" already exists.`);
       }
       const lim = await plans.checkLimit(p.orgId, p.org.plan, 'agents');
@@ -1086,20 +1091,35 @@ const TOOLS = [
     handler: async (a, p) => {
       if (!['http', 'icmp', 'dns', 'tcp', 'traceroute'].includes(a.type)) return fail('bad type.');
       if (!isStr(a.target, 300)) return fail('target required.');
+      // The same gate the console's create goes through: a target the runner
+      // cannot resolve would be a live check that reports DOWN every interval.
+      const tErr = require('../engine/synthetics').targetError(a.type, a.target);
+      if (tErr) return fail(tErr);
       const minIv = plans.minIntervalFor(p.org.plan);   // plan-dependent cadence floor
       const intervalS = clampInt(a.intervalS, minIv, 3600, Math.max(60, minIv));
       // insertWithinLimit enforces the shared checks budget in the WHERE of the
       // insert itself — the same atomic cap the REST create uses, so an agent
       // cannot race past the plan limit. assertions/user_agent are UI-only here.
+      // Stored canonical, as the console stores it, so no runner has to have an
+      // opinion about a scheme-less target.
+      const synth = require('../engine/synthetics');
+      const target = a.type === 'http' ? httpTarget(a.target) : a.target;
       const r = await plans.insertWithinLimit(p.orgId, p.org.plan, 'checks',
         `INSERT INTO synthetic_checks (org_id, type, target, interval_s, timeout_ms,
            enabled, assertions, user_agent, created_at)
          SELECT ?, ?, ?, ?, ?, 1, ?, ?, ?`,
-        [p.orgId, a.type, a.target, intervalS, clampInt(a.timeoutMs, 500, 60000, 5000), null, null, now()],
+        [p.orgId, a.type, target, intervalS, clampInt(a.timeoutMs, 500, 60000, 5000), null, null, now()],
         '', { returningId: true });
       if (r.refused) return fail('Plan check limit reached — upgrade the plan to add more checks.');
-      auditTool(p, 'check_create', `${a.type} ${a.target}`);
-      return ok({ id: r.id, type: a.type, target: a.target, intervalSeconds: intervalS, enabled: 1 });
+      // "All agents", written out as rows exactly like the console's create.
+      // No rows would mean "anywhere" to the scheduler — every booked managed
+      // node, including for a private target, which a managed node must never
+      // be handed (engine/synthetics.js § runnableLocationIds).
+      const locIns = q.prepare('INSERT INTO check_locations (check_id, location_id) VALUES (?, ?) ON CONFLICT DO NOTHING');
+      const privateTarget = synth.privateTargetLiteral(a.type, target);
+      for (const loc of await synth.runnableLocationIds(p.orgId, { privateTarget })) await locIns.run(r.id, loc);
+      auditTool(p, 'check_create', `${a.type} ${target}`);
+      return ok({ id: r.id, type: a.type, target, intervalSeconds: intervalS, enabled: 1 });
     },
   },
 

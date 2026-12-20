@@ -19,7 +19,9 @@ app.use('/api/billing/webhook', express.raw({ type: '*/*', limit: '1mb' }));
 // same story for the LiveKit webhook (OpsCat Bridge)
 app.use('/api/hooks/livekit', express.raw({ type: '*/*', limit: '1mb' }));
 // Bridge speech chunks (audio/* only — the JSON room routes stay untouched)
-app.use('/api/room', express.raw({ type: 'audio/*', limit: '4mb' }));
+// 1 MB is about four minutes of Opus, and the browser cuts at every pause — the
+// 4 MB this used to allow was read into memory for anyone holding a session.
+app.use('/api/room', express.raw({ type: 'audio/*', limit: '1mb' }));
 app.use(express.json({ limit: '1mb' }));
 // the public status page's "report a problem" form posts urlencoded
 app.use(express.urlencoded({ extended: false, limit: '64kb' }));
@@ -111,7 +113,11 @@ app.get('/api/plans', (req, res) => res.json({
     google: eeOAuth && !!config.google.clientId,
     microsoft: eeOAuth && !!config.microsoft.clientId,
     github: !!config.github.clientId,
-    signupsOpen: config.signupsOpen && edition.isCloud(),
+    signupsOpen: config.signupsOpen && edition.isCloud() && require('./mailer').mailConfigured(),
+    // Whether a signup waits for a platform operator. The form words its
+    // button and its confirmation from this — "request access", not "create
+    // account" — so nobody is told they have an account they cannot open yet.
+    signupApproval: config.signupApproval,
     // Whether this instance can send mail at all. The login screen hides the
     // magic-link tab without it (the route silently no-ops), and the invite
     // dialog says "send an invitation" instead of promising one it cannot send.
@@ -228,6 +234,9 @@ app.use((err, req, res, next) => {
  */
 async function boot() {
   await db.init();
+  // Today's allowances (mail, events, platform speech) as the last process left
+  // them — before anything can spend one, i.e. before listen.
+  await require('./lib/day-budget').load();
   /* ClickHouse holds the log LINES when it is configured, and nothing else
    * (src/db/log-store.js). Configured-but-unreachable is a HARD FAILURE, not a
    * fallback: silently serving logs from Postgres instead would split one
@@ -262,6 +271,7 @@ async function boot() {
   require('./engine/oncall').start();        // on-call gap watch (docs/ONCALL-V1.md)
   require('./engine/alert-chain').start();   // escalation clock — sweeps timers due while we were down
   require('./engine/bridge-insights').start(); // Bridge AI analyzer (docs/BRIDGE.md phase 3)
+  require('./lib/day-budget').start();       // writes the allowances behind every minute + on SIGTERM
 
   app.listen(config.port, () => {
     console.log(`OpsCat server listening on :${config.port}`);

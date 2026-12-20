@@ -21,6 +21,17 @@
  *     message. Both refusals are reported with a reason rather than by the
  *     method quietly not being in the list — a person who added their phone and
  *     is never called has no way to tell the difference from a quiet night.
+ *  3. **A verification is the ORGANIZATION's, not the account's** (migration
+ *     046). The code is sent by one organization's provider, on that
+ *     organization's plan — and an organization on the bring-your-own `webhook`
+ *     provider receives the code ITSELF, so it can "verify" a number its member
+ *     does not hold. What it proved is therefore only good for its own alerts:
+ *     a number verified in A is unverified in B until B's provider has sent a
+ *     code of its own. Otherwise A could make B's Twilio ring, and bill B for,
+ *     a stranger. Hence `contact_method_verifications`, one row per
+ *     (method, organization); `contact_methods.verified_at` means nothing for
+ *     sms/voice any more and is kept NULL there, so a reader that still looks
+ *     at it fails closed.
  */
 const q = require('../db/shim');
 const config = require('../config');
@@ -74,6 +85,39 @@ function displayAddress(row) {
 }
 
 const qOrgPlan = q.prepare('SELECT plan FROM organizations WHERE id = ?');
+const qVerifiedIn = q.prepare(`SELECT verified_at FROM contact_method_verifications
+  WHERE method_id = ? AND org_id = ?`);
+const qVerifications = q.prepare(`SELECT org_id, verified_at FROM contact_method_verifications
+  WHERE method_id = ?`);
+const insVerification = q.prepare(`INSERT INTO contact_method_verifications (method_id, org_id, verified_at)
+  VALUES (?, ?, ?) ON CONFLICT (method_id, org_id) DO NOTHING`);
+
+/**
+ * When `orgId` verified this metered method, or null. Never answers for another
+ * organization: that one's provider sent the code, not this one's.
+ */
+async function verifiedAtIn(row, orgId) {
+  if (!row || row.id == null || !orgId) return null;
+  const v = await qVerifiedIn.get(row.id, orgId);
+  return v ? Number(v.verified_at) : null;
+}
+
+/**
+ * The owner's view of where a metered method is verified — for the "verified
+ * here / verify it here" line on their own screen. The other organizations are
+ * returned as a COUNT on purpose: the screen needs "somewhere else", not which.
+ */
+async function verificationState(row, orgId) {
+  if (!isMetered(row.kind)) return { verifiedAt: row.verified_at ?? null, elsewhere: 0 };
+  const all = await qVerifications.all(row.id);
+  const here = all.find((v) => v.org_id === orgId);
+  return { verifiedAt: here ? Number(here.verified_at) : null, elsewhere: all.filter((v) => v.org_id !== orgId).length };
+}
+
+/** Record that `orgId`'s provider proved this number. Never touches another org's row. */
+async function markVerified(methodId, orgId, at) {
+  return insVerification.run(methodId, orgId, at);
+}
 
 /**
  * May this method be used to deliver an alert for `orgId`?
@@ -82,8 +126,12 @@ const qOrgPlan = q.prepare('SELECT plan FROM organizations WHERE id = ?');
  */
 async function usable(row, orgId) {
   if (!isMetered(row.kind)) return { ok: true };
-  if (!row.verified_at) {
-    return { ok: false, reason: `${row.kind} number not verified — verify it under On-Call › My on-call` };
+  // Verified for THIS organization, not "verified somewhere". The reason is the
+  // same whether the number is verified in another organization or nowhere: it
+  // lands in this organization's notification log, and which other
+  // organizations its member belongs to is not this one's business.
+  if ((await verifiedAtIn(row, orgId)) === null) {
+    return { ok: false, reason: `${row.kind} number not verified for this organization — verify it under On-Call › My on-call` };
   }
   const org = await qOrgPlan.get(orgId);
   if (!plans.hasFeature(org ? org.plan : 'free', row.kind)) {
@@ -105,5 +153,5 @@ function normalisePhone(raw) {
 module.exports = {
   ENCRYPTED_KINDS, METERED_KINDS, TYPED_KINDS,
   isEncryptedKind, isMetered, encodeAddress, decodeAddress, displayAddress,
-  usable, normalisePhone,
+  usable, normalisePhone, verifiedAtIn, verificationState, markVerified,
 };

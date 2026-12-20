@@ -375,6 +375,101 @@ async function dispatchChecks() {
   chk('a caller with only a message still gets the layout',
     sent[0].html.includes('MEDIUM 40') && sent[0].html.includes('This is a test from OpsCat.'));
   chk('… and no bare <pre> is left anywhere', !/<pre/i.test(sent[0].html));
+
+  // ── 4. whose address it is, and how much of it one tenant may use ────────
+  // The sender line was a free 10 000-character string per organization and
+  // nothing bounded what an organization could send. Both rules are the cloud
+  // edition's — on a self-hosted instance the SMTP server is the operator's
+  // own — so each is checked in both editions.
+  const orgMail = require('./src/lib/org-mail');
+  const edition = require('./src/edition');
+  const { setOrgSetting, setSetting } = require('./src/db');
+  const { newId, now } = require('./src/util');
+  const realCloud = edition.isCloud;
+  const asCloud = (on) => { edition.isCloud = () => on; };
+  const tenant = newId();
+  await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
+    VALUES (?, 'Tenant', 'tenant-mail', 'free', 'active', ?)`).run(tenant, now());
+  await setSetting('alert_email_from', 'OpsCat Alerts <alerts@opscat.test>');
+  const tRule = { ...rule, org_id: tenant };
+
+  asCloud(true);
+  orgMail._reset();
+  await setOrgSetting(tenant, 'alert_email_from', 'PayPal Security <service@paypal.example>');
+  sent.length = 0;
+  await alerts.dispatch(tRule, { ...ev, org_id: tenant });
+  chk('cloud: a tenant\'s sender ADDRESS is ignored — the mail leaves from the platform\'s',
+    /<alerts@opscat\.test>$/.test(sent[0].from) && !sent[0].from.includes('paypal.example'), sent[0].from);
+  chk('…its display name is kept, and says where the mail comes from',
+    sent[0].from === 'PayPal Security via OpsCat <alerts@opscat.test>', sent[0].from);
+  await setOrgSetting(tenant, 'alert_email_from', 'Evil" <x@y.example>, "Other <a@b.example>');
+  chk('a display name cannot close its quotes or open a second address',
+    !/["\\]/.test(orgMail.senderFor(tenant)) && (orgMail.senderFor(tenant).match(/</g) || []).length === 1,
+    orgMail.senderFor(tenant));
+  await setOrgSetting(tenant, 'alert_email_from', '');
+  chk('a tenant with no sender of its own gets the platform\'s line',
+    orgMail.senderFor(tenant) === 'OpsCat Alerts <alerts@opscat.test>', orgMail.senderFor(tenant));
+
+  chk('the settings route\'s validator refuses a second line (a header of its own)',
+    orgMail.fromError('NOC\r\nBcc: victim@example.com <noc@example.com>') !== null);
+  chk('…and something that is not an address', orgMail.fromError('just a name') !== null);
+  chk('…and a line longer than a sender needs', orgMail.fromError(`${'A'.repeat(250)} <a@b.example>`) !== null);
+  chk('…while a name with an address, a bare address and "cleared" pass',
+    orgMail.fromError('Acme NOC <noc@acme.example>') === null && orgMail.fromError('noc@acme.example') === null
+    && orgMail.fromError('') === null);
+
+  // The allowance, in recipients. Free is 100 a day.
+  const plansMod = require('./src/plans');
+  const freeCap = plansMod.limitFor('free', 'mailsPerDay');
+  chk('every plan has a mail allowance, Enterprise included',
+    ['free', 'pro', 'business', 'enterprise'].every((k) => plansMod.limitFor(k, 'mailsPerDay') > 0),
+    JSON.stringify(['free', 'pro', 'business', 'enterprise'].map((k) => plansMod.limitFor(k, 'mailsPerDay'))));
+  orgMail._reset();
+  const twenty = JSON.stringify(Array.from({ length: 20 }, (_, i) => `r${i}@example.com`));
+  sent.length = 0;
+  for (let i = 0; i < freeCap / 20; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    await alerts.dispatch({ ...tRule, recipients: twenty }, { ...ev, org_id: tenant });
+  }
+  chk('mail up to the allowance goes out', sent.length === freeCap / 20, `${sent.length}`);
+  let over = null;
+  try { await alerts.dispatch(tRule, { ...ev, org_id: tenant }); } catch (e) { over = e.message; }
+  chk('the first recipient past it is refused, with the reason the notification log will show',
+    /daily e-mail allowance/.test(over || ''), String(over));
+  chk('…and nothing was handed to the transport', sent.length === freeCap / 20, `${sent.length}`);
+  const auditRows = async () => Number((await q.prepare(
+    "SELECT COUNT(*) AS n FROM audit_log WHERE org_id = ? AND action = 'mail_allowance_reached'").get(tenant)).n);
+  try { await alerts.dispatch(tRule, { ...ev, org_id: tenant }); } catch { /* refused again */ }
+  await new Promise((res) => setTimeout(res, 50)); // audit() is fire-and-forget by design
+  chk('the organization\'s audit trail says so ONCE, not once per refused mail', (await auditRows()) === 1, `${await auditRows()}`);
+  sent.length = 0;
+  await alerts.dispatch(rule, ev);
+  // Asked of a second organization on the SAME plan: one on a larger plan
+  // would still send out of a counter shared by everybody, and pass.
+  const tenant2 = newId();
+  await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
+    VALUES (?, 'Tenant Two', 'tenant-mail-2', 'free', 'active', ?)`).run(tenant2, now());
+  chk('the allowance is per organization: another one still sends',
+    sent.length === 1 && (await orgMail.take(tenant2, 1)).ok === true, `${sent.length}`);
+  const tomorrow = Date.now() + 86400000;
+  chk('a new UTC day is a new allowance', (await orgMail.take(tenant, 1, tomorrow)).ok === true);
+  // A batch that does not fit is refused WHOLE — sending to the first few of
+  // twenty recipients is a page that reached an arbitrary subset.
+  orgMail._reset();
+  await orgMail.take(tenant, freeCap - 5);
+  const partial = await orgMail.take(tenant, 20);
+  chk('a batch that does not fit takes nothing', partial.ok === false && (await orgMail.take(tenant, 5)).ok === true,
+    JSON.stringify(partial));
+
+  // Community: the operator's own server, their own rules.
+  asCloud(false);
+  orgMail._reset();
+  await setOrgSetting(tenant, 'alert_email_from', 'Acme NOC <noc@acme.example>');
+  chk('community: the organization\'s own sender line is used as typed',
+    orgMail.senderFor(tenant) === 'Acme NOC <noc@acme.example>', orgMail.senderFor(tenant));
+  chk('community: there is no allowance', (await orgMail.take(tenant, 100000)).ok === true
+    && (await orgMail.allowanceFor(tenant)) === -1);
+  edition.isCloud = realCloud;
 }
 
 async function main() {

@@ -382,6 +382,49 @@ async function main() {
   chk('and ingests past every other tier', unlimited.status === 200, `${unlimited.status}`);
   await setPlan(FREE, 'free');
 
+  // ── the DAILY EVENT cap: the doors the line allowance never saw ────────────
+  // /v1/ingest/events, the webhook and Sentry receivers and OTLP span errors
+  // write an EVENT and no log line, so `ingest_stats` never moved and the
+  // allowance above did not apply to them at all. Free is 5 000 a day. The
+  // counter is pre-spent through the module — 5 000 requests would be the
+  // key's own rate limiter under test, not this.
+  const post = async (p, body) => {
+    const r = await fetch(`${BASE}${p}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Key': INGEST_KEY },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const eventRows = async () => Number((await q.prepare(
+    "SELECT COUNT(*) c FROM events WHERE org_id = ? AND device = 'cap-evt'").get(FREE)).c);
+  plans._resetEventBudget();
+  const linesBeforeEvents = await plans.ingestLinesToday(FREE);
+  await plans.takeIngestEvents(FREE, 4997);
+  const e1 = await post('/v1/ingest/events', { name: 'cap_event_1', device: 'cap-evt', severity: 50 });
+  const e2 = await post('/v1/ingest/webhook', { name: 'cap_event_2', device: 'cap-evt', severity: 50 });
+  const e3 = await post('/v1/integrations/sentry', { project_name: 'cap-evt', message: 'boom', level: 'error' });
+  chk('events up to the daily allowance are accepted on all three doors',
+    e1.status === 200 && e2.status === 200 && e3.status === 200 && (await eventRows()) === 3,
+    `${e1.status}/${e2.status}/${e3.status} rows ${await eventRows()}`);
+  const e4 = await post('/v1/ingest/events', { name: 'cap_event_4', device: 'cap-evt', severity: 50 });
+  const e5 = await post('/v1/ingest/webhook', { name: 'cap_event_5', device: 'cap-evt', severity: 50 });
+  const e6 = await post('/v1/integrations/sentry', { project_name: 'cap-evt', message: 'again', level: 'warning' });
+  chk('the event past it is refused with 429 on each of them',
+    e4.status === 429 && e5.status === 429 && e6.status === 429, `${e4.status}/${e5.status}/${e6.status}`);
+  chk('the refusal names the limit', /daily event ingest limit reached \(5000 events a day/.test(e4.body?.error || ''), e4.body?.error);
+  chk('a refused event writes no event row', (await eventRows()) === 3, `${await eventRows()}`);
+  const spanErr = { resourceSpans: [{ resource: { attributes: [{ key: 'service.name', value: { stringValue: 'cap-evt' } }] },
+    scopeSpans: [{ spans: [{ name: 'GET /x', status: { code: 2, message: 'boom' } }] }] }] };
+  const t1 = await post('/v1/otlp/v1/traces', spanErr);
+  chk('an OTLP error span past the allowance is acknowledged but not stored',
+    t1.status === 200 && t1.body?.errorEvents === 0 && (await eventRows()) === 3, `${t1.status} ${JSON.stringify(t1.body)}`);
+  await setPlan(FREE, 'pro');
+  const e7 = await post('/v1/ingest/events', { name: 'cap_event_7', device: 'cap-evt', severity: 50 });
+  chk('the event ceiling is the plan\'s: one tier up the same request lands', e7.status === 200 && (await eventRows()) === 4, `${e7.status}`);
+  await setPlan(FREE, 'free');
+  chk('events do not eat the LINE allowance — two counters, two doors',
+    (await plans.ingestLinesToday(FREE)) === linesBeforeEvents, `${await plans.ingestLinesToday(FREE)} vs ${linesBeforeEvents}`);
+
   // ── community edition: the self-hosted promise ─────────────────────────────
   plans.setEnforce(false);
   await setOrgSetting(FREE, 'retention_logs_days', '3650');

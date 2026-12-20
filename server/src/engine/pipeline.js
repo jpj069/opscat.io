@@ -7,8 +7,9 @@
 // keeps `classify()` — called once per ingested line — a plain function.
 const q = require('../db/shim');
 const logs = require('../db/log-store');   // log LINES may not be in `q` — see db/log-store.js
-const { getOrgSetting } = require('../db');
+const { getOrgSetting, setOrgSetting } = require('../db');
 const { now, DEFAULT_ORG_ID } = require('../util');
+const { withDeadline } = require('../lib/deadline');
 
 // Built-in classifiers, evaluated in order; first match wins.
 // Custom classifiers are per-organization (org_settings key 'classifiers',
@@ -38,7 +39,10 @@ const BUILTIN_CLASSIFIERS = [
 
 // compiled custom classifiers per org, invalidated by loadClassifiers()
 const customCache = new Map();
+const NO_RULES = Object.freeze([]);
 function customClassifiersFor(orgId) {
+  // Both are the budget below taking the chain away — see `guarded()`.
+  if (bypassOrg === orgId || chainSuspendedUntil(orgId)) return NO_RULES;
   let list = customCache.get(orgId);
   if (list) return list;
   list = [];
@@ -46,13 +50,19 @@ function customClassifiersFor(orgId) {
     const raw = getOrgSetting(orgId, 'classifiers');
     if (raw) {
       list = JSON.parse(raw)
+        // `idx` is the rule's place in the STORED array, taken before the filter:
+        // it is how a rule that has to be switched off finds its own row again.
+        .map((c, idx) => ({ c, idx }))
         // `enabled: false` is a DRAFT — stored, listed and testable, but not part
         // of the chain. Absent means enabled, so every rule written before drafts
         // existed stays live.
-        .filter((c) => c.enabled !== false)
-        .map((c) => ({
-          re: new RegExp(c.pattern, c.flags || 'i'),
-          name: c.name, sev: c.severity, target: c.targetGroup,
+        .filter(({ c }) => c.enabled !== false)
+        .map(({ c, idx }) => ({
+          // `g` and `y` make `exec` stateful (`lastIndex`), so one rule would
+          // match every other line. The classifier route never stores them; the
+          // settings route did not check.
+          re: new RegExp(c.pattern, /^[imsu]{1,4}$/.test(c.flags || '') ? c.flags : 'i'),
+          name: c.name, sev: c.severity, target: c.targetGroup, idx, pattern: c.pattern,
         }));
     }
   } catch { list = []; }
@@ -69,25 +79,174 @@ function loadClassifiers(orgId) {
 // lines create events even without a pattern match.
 const SYSLOG_FLOOR = [92, 88, 82, 55, 35, 15, 0, 0];
 
+const hit = (c, m, source) => ({
+  name: c.name,
+  severity: c.sev,
+  target: c.target && m[c.target] ? String(m[c.target]).slice(0, 200) : null,
+  source, pattern: c.re.source,
+});
+
 function classify(line, syslogSev, orgId = DEFAULT_ORG_ID) {
-  for (const [source, list] of [['custom', customClassifiersFor(orgId)], ['builtin', BUILTIN_CLASSIFIERS]]) {
-    for (const c of list) {
-      const m = c.re.exec(line);
-      if (m) {
-        return {
-          name: c.name,
-          severity: c.sev,
-          target: c.target && m[c.target] ? String(m[c.target]).slice(0, 200) : null,
-          source, pattern: c.re.source,
-        };
-      }
-    }
+  for (const c of customClassifiersFor(orgId)) {
+    // Two assignments per rule so that, if this `exec` is the one that never
+    // returns, whoever interrupted it can read which rule and which line it was.
+    flightRule = c; flightLine = line;
+    const m = c.re.exec(line);
+    if (m) { flightRule = null; return hit(c, m, 'custom'); }
+  }
+  flightRule = null;
+  for (const c of BUILTIN_CLASSIFIERS) {
+    const m = c.re.exec(line);
+    if (m) return hit(c, m, 'builtin');
   }
   const floor = SYSLOG_FLOOR[Math.min(7, Math.max(0, syslogSev ?? 6))];
   if (floor >= 20) {
     return { name: 'syslog_sev' + syslogSev, severity: floor, target: null, source: 'syslog', pattern: null };
   }
   return null;
+}
+
+/* ---- the budget on a tenant's rules ----
+ *
+ * A custom rule is somebody else's program running on the one thread every
+ * tenant shares, and a regular expression can take longer than the universe has
+ * (`lib/deadline.js` has the mechanics). So the walk over an org's own rules is
+ * given a wall-clock budget, and what happens when it runs out is decided here.
+ *
+ *   One batch's classification gets CLASSIFY_BUDGET_MS. 500 lines against 100
+ *   ordinary rules is ~25 ms measured, so the budget is ten times a full batch
+ *   of honest work and still a quarter of a second.
+ *
+ *   When it runs out, the rule that was executing is tried ALONE against the
+ *   line it was on, for PROBE_BUDGET_MS. That probe is what separates the two
+ *   causes, and they need opposite answers:
+ *
+ *     the rule cannot finish one line  → it is switched to a DRAFT, in the
+ *       stored list, with `quarantined` set to when. A draft is a state the
+ *       product already has and the admin already understands; the rule is not
+ *       deleted, the screen says why, and switching it back on unchanged only
+ *       repeats this.
+ *     the rule is fine on its own      → nobody is to blame; the chain was
+ *       merely slow in total, or the host was busy. This batch is classified
+ *       by the built-in rules alone and nothing is switched off.
+ *
+ *   Either way the org takes a STRIKE. STRIKE_LIMIT of them inside an hour
+ *   suspend the org's whole custom chain for SUSPEND_MS. Without that the bound
+ *   is per offence and an offence costs one admin write: five patterns a second
+ *   is a quarter of the thread, indefinitely, from one approved account.
+ *
+ * What a suspended or bypassed chain costs is real and is the reason every one
+ * of these is audited in the org's own trail: lines keep being stored and the
+ * built-in rules keep raising events, but the org's custom names and severities
+ * are not applied until the chain is back. That is a visible degradation for one
+ * tenant, chosen over an invisible one for all of them.
+ *
+ * Strikes and suspensions are in memory. A restart forgets them, and the first
+ * slow batch after it starts the count again — the bound per offence does not
+ * depend on the memory, only the escalation does.
+ */
+const CLASSIFY_BUDGET_MS = 250;
+const PROBE_BUDGET_MS = 25;
+const STRIKE_LIMIT = 3;
+const STRIKE_WINDOW_MS = 3600000;
+const SUSPEND_MS = 3600000;
+
+let flightRule = null;   // the custom rule `classify` is executing right now
+let flightLine = '';
+let bypassOrg = null;    // set for the length of ONE synchronous re-run
+const strikes = new Map();          // orgId -> timestamps inside the window
+const suspended = new Map();        // orgId -> until
+
+function chainSuspendedUntil(orgId) {
+  const until = suspended.get(orgId);
+  if (!until) return 0;
+  if (until > now()) return until;
+  suspended.delete(orgId);
+  return 0;
+}
+
+/** @returns {boolean} true when this strike suspended the chain */
+function strike(orgId) {
+  const t = now();
+  const recent = (strikes.get(orgId) || []).filter((s) => s > t - STRIKE_WINDOW_MS);
+  recent.push(t);
+  if (recent.length < STRIKE_LIMIT) { strikes.set(orgId, recent); return false; }
+  strikes.delete(orgId);
+  suspended.set(orgId, t + SUSPEND_MS);
+  return true;
+}
+
+// Required lazily: security.js is loaded by nearly everything, and this module
+// by the engines security.js must not depend on.
+const audit = (action, detail, orgId) => require('../security').audit(null, action, detail, orgId);
+
+async function persistQuarantine(orgId, rule) {
+  try {
+    const arr = JSON.parse(getOrgSetting(orgId, 'classifiers') || '[]');
+    const stored = arr[rule.idx];
+    // Edited between the timeout and here: the row at that place is another
+    // rule now, and switching IT off would punish the wrong one.
+    if (!stored || stored.pattern !== rule.pattern) return;
+    stored.enabled = false;
+    stored.quarantined = new Date(now()).toISOString();
+    await setOrgSetting(orgId, 'classifiers', JSON.stringify(arr));
+  } catch (e) {
+    console.error('classifier quarantine not stored:', e && e.message);
+  }
+}
+
+/**
+ * Run a SYNCHRONOUS classification pass for one org inside the budget.
+ * `pass` is called again from the start when it is interrupted, so it must
+ * build its result from nothing each time.
+ * @template T
+ * @param {string} orgId
+ * @param {() => T} pass
+ * @returns {{value: T, settled: Promise<unknown>}} `settled` resolves once any
+ *   rule this run switched off has been written back
+ */
+function guarded(orgId, pass) {
+  const writes = [];
+  const done = (value) => ({ value, settled: Promise.all(writes) });
+  for (;;) {
+    // No custom rule, no stranger's program: the built-ins are ours.
+    if (!customClassifiersFor(orgId).length) return done(pass());
+    flightRule = null;
+    const run = withDeadline(pass, CLASSIFY_BUDGET_MS);
+    if (run.ok) return done(run.value);
+
+    const rule = flightRule;
+    const line = flightLine;
+    flightRule = null;
+    const guilty = !!rule && !withDeadline(() => rule.re.exec(line), PROBE_BUDGET_MS).ok;
+    const nowSuspended = strike(orgId);
+    if (guilty) {
+      const list = customCache.get(orgId);
+      if (list) customCache.set(orgId, list.filter((c) => c !== rule));
+      writes.push(persistQuarantine(orgId, rule));
+      audit('classifier_quarantined',
+        `rule "${rule.name}" could not finish one line in ${PROBE_BUDGET_MS}ms and was switched to draft`, orgId);
+    } else {
+      audit('classifier_budget_exceeded',
+        `custom rules took over ${CLASSIFY_BUDGET_MS}ms on one batch; it was classified by the built-in rules only`, orgId);
+    }
+    if (nowSuspended) {
+      audit('classifiers_suspended',
+        `${STRIKE_LIMIT} slow batches within an hour: custom rules are off for ${SUSPEND_MS / 60000} minutes`, orgId);
+    }
+    if (!guilty && !nowSuspended) {
+      bypassOrg = orgId;
+      try { return done(pass()); } finally { bypassOrg = null; }
+    }
+    // Otherwise go round again: the chain is one rule shorter, or empty.
+  }
+}
+
+/** One line through the chain, inside the budget (the admin's tester). */
+async function classifyGuarded(line, syslogSev, orgId = DEFAULT_ORG_ID) {
+  const { value, settled } = guarded(orgId, () => classify(line, syslogSev, orgId));
+  await settled;
+  return value;
 }
 
 // serializable rule listing for the admin UI (never exposes compiled regexes)
@@ -103,6 +262,8 @@ function listClassifiers(orgId) {
       severity: c.sev, targetGroup: c.target ?? null,
     })),
     custom,
+    // Non-null while the budget has the org's own rules switched off.
+    suspendedUntil: chainSuspendedUntil(orgId) || null,
   };
 }
 
@@ -221,47 +382,57 @@ function emit(type, payload) {
  */
 async function ingestLogs(entries, source, orgId = DEFAULT_ORG_ID) {
   const t = now();
-  let bytes = 0;
-  const logRows = [];        // 7-element parameter tuples, one per accepted line
-  const matches = [];        // one per classified line, in arrival order
   const touchedEvents = [];
-  const emittedLogs = [];
 
-  for (const e of entries) {
-    const device = String(e.device || 'unknown').slice(0, 100);
-    const line = String(e.line || '').slice(0, 8192);
-    if (!line) continue;
-    const sev = Number.isInteger(e.sev) ? Math.min(7, Math.max(0, e.sev)) : 6;
-    let ts = Number.isFinite(e.ts) ? e.ts : t;
-    if (ts < 1e12) ts *= 1000; // seconds → ms
-    if (ts > t + 5 * 60 * 1000 || ts < t - 30 * 24 * 3600 * 1000) ts = t; // reject silly timestamps
-    logRows.push({ orgId, ts, device, line, sev, source,
-      meta: e.meta ? JSON.stringify(e.meta).slice(0, 2000) : null });
-    bytes += Buffer.byteLength(line);
-    const cls = classify(line, sev, orgId);
-    /* `matched` lets Scout mine only lines no classifier knows — and the syslog
-     * FLOOR is not a classifier knowing anything.
-     *
-     * `classify` returns a match for any line whose syslog severity is warning
-     * or worse, so that a critical line becomes an event even when no rule names
-     * it. That is right for the event path and was silently wrong here: it is a
-     * generated name (`syslog_sev4`) with a null pattern, saying only how loud
-     * the sender thought it was. Treating it as "known" made Scout blind to
-     * warnings and errors off network gear — which is precisely the population
-     * Scout exists to find rules for. A customer's whole syslog feed produced
-     * no suggestions at all above severity 5, and nothing said so.
-     *
-     * Measured on the collector harness: a line nothing could possibly classify
-     * still produced zero templates, because it carried `sev: 4`. */
-    emittedLogs.push({ orgId, ts, device, line, sev, matched: !!cls && cls.source !== 'syslog' });
-    if (!cls) continue;
-    const ip = e.meta && typeof e.meta.ip === 'string' ? e.meta.ip.slice(0, 45) : null;
-    matches.push({
-      ts, device, ip, cls,
-      dedupe: `${cls.name}|${device}|${cls.target || ''}`,
-      desc: (cls.target ? `${cls.name} ${cls.target}` : line).slice(0, 300),
-    });
-  }
+  /* The first pass, as a function, because it may be run more than once: it is
+   * the part that executes the org's own rules, so it runs inside the budget
+   * (`guarded`) and starts again from nothing when a rule is switched off under
+   * it. It touches no storage and no shared state — that is what makes
+   * restarting it safe, and it was already true before there was a budget. */
+  const pass = () => {
+    let bytes = 0;
+    const logRows = [];        // one per accepted line
+    const matches = [];        // one per classified line, in arrival order
+    const emittedLogs = [];
+    for (const e of entries) {
+      const device = String(e.device || 'unknown').slice(0, 100);
+      const line = String(e.line || '').slice(0, 8192);
+      if (!line) continue;
+      const sev = Number.isInteger(e.sev) ? Math.min(7, Math.max(0, e.sev)) : 6;
+      let ts = Number.isFinite(e.ts) ? e.ts : t;
+      if (ts < 1e12) ts *= 1000; // seconds → ms
+      if (ts > t + 5 * 60 * 1000 || ts < t - 30 * 24 * 3600 * 1000) ts = t; // reject silly timestamps
+      logRows.push({ orgId, ts, device, line, sev, source,
+        meta: e.meta ? JSON.stringify(e.meta).slice(0, 2000) : null });
+      bytes += Buffer.byteLength(line);
+      const cls = classify(line, sev, orgId);
+      /* `matched` lets Scout mine only lines no classifier knows — and the syslog
+       * FLOOR is not a classifier knowing anything.
+       *
+       * `classify` returns a match for any line whose syslog severity is warning
+       * or worse, so that a critical line becomes an event even when no rule names
+       * it. That is right for the event path and was silently wrong here: it is a
+       * generated name (`syslog_sev4`) with a null pattern, saying only how loud
+       * the sender thought it was. Treating it as "known" made Scout blind to
+       * warnings and errors off network gear — which is precisely the population
+       * Scout exists to find rules for. A customer's whole syslog feed produced
+       * no suggestions at all above severity 5, and nothing said so.
+       *
+       * Measured on the collector harness: a line nothing could possibly classify
+       * still produced zero templates, because it carried `sev: 4`. */
+      emittedLogs.push({ orgId, ts, device, line, sev, matched: !!cls && cls.source !== 'syslog' });
+      if (!cls) continue;
+      const ip = e.meta && typeof e.meta.ip === 'string' ? e.meta.ip.slice(0, 45) : null;
+      matches.push({
+        ts, device, ip, cls,
+        dedupe: `${cls.name}|${device}|${cls.target || ''}`,
+        desc: (cls.target ? `${cls.name} ${cls.target}` : line).slice(0, 300),
+      });
+    }
+    return { bytes, logRows, matches, emittedLogs };
+  };
+  const { value: { bytes, logRows, matches, emittedLogs }, settled } = guarded(orgId, pass);
+  await settled;
   const accepted = logRows.length;
 
   if (accepted) {
@@ -426,34 +597,42 @@ async function backtest({ orgId = DEFAULT_ORG_ID, pattern, flags = 'i', name = '
   const keys = new Set();
   const caseKeys = new Set();
   const started = Date.now();
-  for (const r of rows) {
-    if (out.scanned % 500 === 0 && Date.now() - started > DRYRUN_BUDGET_MS) {
-      out.timedOut = true;
-      break;
+  /* The polite stop above is consulted BETWEEN lines, so it cannot end the one
+   * `exec` that never returns — and this is the endpoint that runs a pattern
+   * straight out of a text field. The hard stop is what bounds it; `out` is
+   * filled in place, so whatever was counted before the stop is still reported. */
+  const scan = () => {
+    for (const r of rows) {
+      if (out.scanned % 500 === 0 && Date.now() - started > DRYRUN_BUDGET_MS) {
+        out.timedOut = true;
+        break;
+      }
+      out.scanned++;
+      const m = re.exec(r.line);
+      if (!m) continue;
+      out.matched++;
+      const current = classify(r.line, r.sev, orgId);
+      if (current && current.source === 'custom') { out.shadowed++; continue; }
+      if (current) out.takeover++; else out.fresh++;
+      const target = targetGroup && m[targetGroup] ? String(m[targetGroup]).slice(0, 200) : null;
+      const key = `${name}|${r.device}|${target || ''}`;
+      keys.add(key);
+      if (severity >= CASE_THRESHOLD) caseKeys.add(key);
+      if (out.samples.length < 5) {
+        out.samples.push({
+          ts: r.ts, device: r.device, line: r.line.slice(0, 300), target,
+          replaces: current ? { name: current.name, source: current.source } : null,
+        });
+      }
     }
-    out.scanned++;
-    const m = re.exec(r.line);
-    if (!m) continue;
-    out.matched++;
-    const current = classify(r.line, r.sev, orgId);
-    if (current && current.source === 'custom') { out.shadowed++; continue; }
-    if (current) out.takeover++; else out.fresh++;
-    const target = targetGroup && m[targetGroup] ? String(m[targetGroup]).slice(0, 200) : null;
-    const key = `${name}|${r.device}|${target || ''}`;
-    keys.add(key);
-    if (severity >= CASE_THRESHOLD) caseKeys.add(key);
-    if (out.samples.length < 5) {
-      out.samples.push({
-        ts: r.ts, device: r.device, line: r.line.slice(0, 300), target,
-        replaces: current ? { name: current.name, source: current.source } : null,
-      });
-    }
-  }
+  };
+  if (!withDeadline(scan, DRYRUN_BUDGET_MS + 500).ok) out.timedOut = true;
+  flightRule = null;
   out.events = keys.size;
   out.cases = caseKeys.size;
   return out;
 }
 
 module.exports = {
-  ingestLogs, ingestEvent, classify, loadClassifiers, listClassifiers, backtest, on, CASE_THRESHOLD,
+  ingestLogs, ingestEvent, classify, classifyGuarded, loadClassifiers, listClassifiers, backtest, on, CASE_THRESHOLD,
 };

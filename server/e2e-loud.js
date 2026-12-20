@@ -31,7 +31,15 @@
  *     (the provider fetches it before anyone has heard anything), only the
  *     digit `1` does, and a wrong digit does not;
  *   - Web Push: the VAPID key, one row per browser, a malformed subscription
- *     refused, and the subscription stored encrypted.
+ *     refused, and the subscription stored encrypted;
+ *   - a verification belongs to the ORGANIZATION whose provider sent the code
+ *     (migration 046): verified in A is unverified in B — skipped there WITH the
+ *     reason in B's notification log and no SMS sent — a code sent through A's
+ *     provider cannot be confirmed in B, verifying in B leaves A's row alone,
+ *     and an org on the `webhook` provider (which reads the code itself) gets a
+ *     number that is usable for its own alerts only;
+ *   - migration 046 on data that predates it: attribution from the audit trail
+ *     where it still exists, the home organization otherwise, never "everywhere".
  *
  *   cd server && node e2e-loud.js
  */
@@ -89,7 +97,7 @@ const stub = http.createServer((req, res) => {
   req.on('end', () => {
     let parsed = {};
     try { parsed = JSON.parse(body); } catch { /* not ours */ }
-    gateway.push(parsed);
+    gateway.push({ ...parsed, _path: req.url });
     if (gatewayFails) return res.writeHead(500).end('nope');
     res.writeHead(200, { 'Content-Type': 'application/json' })
       .end(JSON.stringify({ id: `stub-${gateway.length}`, price: '0.0075' }));
@@ -150,6 +158,16 @@ const tick = () => new Promise((res) => setTimeout(res, 80));
 const methodRow = (id) => q.prepare('SELECT * FROM contact_methods WHERE id = ?').get(id);
 const alertRow = (id) => q.prepare('SELECT * FROM alerts WHERE id = ?').get(id);
 const notifsFor = (id) => q.prepare('SELECT * FROM notifications WHERE alert_id = ? ORDER BY id').all(id);
+// Where a number is verified — one row per organization since migration 046.
+const verifiedOrgs = async (id) => (await q.prepare(
+  'SELECT org_id FROM contact_method_verifications WHERE method_id = ? ORDER BY org_id').all(id)).map((r) => r.org_id);
+const verifiedAtIn = async (id, org) => {
+  const r = await q.prepare('SELECT verified_at FROM contact_method_verifications WHERE method_id = ? AND org_id = ?').get(id, org);
+  return r ? Number(r.verified_at) : null;
+};
+const unverify = (id) => q.prepare('DELETE FROM contact_method_verifications WHERE method_id = ?').run(id);
+const reverify = (id, org = DEFAULT_ORG_ID) => contacts.markVerified(id, org, now());
+const sameSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 
 /* "does this column exist" without PRAGMA — see the same helper in e2e-oncall.
  * A statement that NAMES the column parses on both engines when it is there and
@@ -169,6 +187,8 @@ async function main() {
     chk(`contact_methods gained ${c}`, await columnExists('contact_methods', c));
   }
   chk('notifications gained cost_micros', await columnExists('notifications', 'cost_micros'));
+  chk('contact_methods gained verify_org_id (046)', await columnExists('contact_methods', 'verify_org_id'));
+  chk('contact_method_verifications exists (046)', await columnExists('contact_method_verifications', 'org_id'));
 
   const anna = await mkUser('anna@e2e.test', 'admin');
   const ben = await mkUser('ben@e2e.test', 'analyst');
@@ -226,6 +246,8 @@ async function main() {
   chk('the screen shows the same reason the delivery log would',
     /not verified/.test(mineBefore.methods.find((m) => m.id === smsId).blockedReason || ''));
   chk('the screen knows the org has a provider at all', mineBefore.telephonyConfigured === true);
+  chk('…and does not claim a number verified nowhere is verified elsewhere',
+    mineBefore.methods.find((m) => m.id === smsId).verifiedElsewhere === false);
 
   // ---- verification --------------------------------------------------------
   gateway.length = 0;
@@ -257,17 +279,21 @@ async function main() {
   const code2 = (String(gateway[0].text).match(/(\d{6})/) || [])[1];
   chk('a fresh code resets the try counter', (await methodRow(smsId)).verify_tries === 0);
   const good = await call(admin, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: code2 });
-  chk('the right code verifies the number', good.status === 200 && !!(await methodRow(smsId)).verified_at);
+  chk('the right code verifies the number — for THIS organization',
+    good.status === 200 && sameSet(await verifiedOrgs(smsId), [DEFAULT_ORG_ID]), JSON.stringify(await verifiedOrgs(smsId)));
+  chk('…and not on the account-wide column, which stays NULL for sms/voice', (await methodRow(smsId)).verified_at === null);
   chk('...and the code is destroyed once used', (await methodRow(smsId)).verify_hash === null);
   chk('a verified number may now be rung',
     (await contacts.usable(await methodRow(smsId), DEFAULT_ORG_ID)).ok === true);
 
   // An expired code is refused even when it is the right one.
-  await q.prepare('UPDATE contact_methods SET verified_at = NULL, verify_hash = ?, verify_expires_at = ? WHERE id = ?')
-    .run(sha256('123456'), now() - 1000, smsId);
+  await unverify(smsId);
+  await q.prepare('UPDATE contact_methods SET verify_hash = ?, verify_expires_at = ?, verify_org_id = ? WHERE id = ?')
+    .run(sha256('123456'), now() - 1000, DEFAULT_ORG_ID, smsId);
   const expired = await call(admin, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: '123456' });
   chk('an expired code is refused', expired.status === 400, `status ${expired.status}`);
-  await q.prepare('UPDATE contact_methods SET verified_at = ?, verify_hash = NULL WHERE id = ?').run(now(), smsId);
+  await q.prepare('UPDATE contact_methods SET verify_hash = NULL WHERE id = ?').run(smsId);
+  await reverify(smsId);
 
   // ---- the plan gate -------------------------------------------------------
   // Turned on explicitly: this proves the GATE, and the check after it proves
@@ -275,6 +301,11 @@ async function main() {
   // edition would have made the loopback stub unreachable through the SSRF guard.
   const freeOrg = await mkOrg('Frugal', 'free');
   const proOrg = await mkOrg('Paying', 'pro');
+  // A verification is per organization (046), so these two need one of their
+  // own for the PLAN to be the only thing left to decide — the free one as an
+  // organization that verified while it still paid and was downgraded since.
+  await reverify(smsId, freeOrg);
+  await reverify(smsId, proOrg);
   chk('community edition gates nothing — the CE promise',
     (await contacts.usable(await methodRow(smsId), freeOrg)).ok === true);
   plans.setEnforce(true);
@@ -287,7 +318,27 @@ async function main() {
     chk('voice follows the same line', plans.hasFeature('pro', 'voice') && !plans.hasFeature('free', 'voice'));
     chk('everything else in On-Call stays ungated — a chain that stops at a licence is not a guarantee',
       plans.hasFeature('free', 'email_alerts'));
+    // The code is sent by the organization's own provider, so the organization
+    // vouches for the number: one that may not use the channel may not verify
+    // for it either — or a free org points `webhook` at its own server, reads
+    // the code there and "verifies" anybody's phone.
+    const planOf = async () => (await q.prepare('SELECT plan FROM organizations WHERE id = ?').get(DEFAULT_ORG_ID)).plan;
+    const planBefore = await planOf();
+    const fresh = (await call(admin, 'POST', '/api/oncall/me/methods', { kind: 'sms', address: '+49 151 55500011' })).j.id;
+    require('./src/routes/oncall')._resetLimiters();
+    await q.prepare("UPDATE organizations SET plan = 'free' WHERE id = ?").run(DEFAULT_ORG_ID);
+    const sentBefore = gateway.length;
+    const freeVerify = await call(admin, 'POST', `/api/oncall/me/methods/${fresh}/verify`, {});
+    chk('a free organization may not send a verification code', freeVerify.status === 402, `status ${freeVerify.status} ${JSON.stringify(freeVerify.j)}`);
+    chk('…and nothing reached the provider', gateway.length === sentBefore, `${sentBefore} -> ${gateway.length}`);
+    chk('…nor is a code waiting on the row', (await methodRow(fresh)).verify_hash === null);
+    await q.prepare("UPDATE organizations SET plan = 'pro' WHERE id = ?").run(DEFAULT_ORG_ID);
+    chk('the same request on a plan with SMS goes out',
+      (await call(admin, 'POST', `/api/oncall/me/methods/${fresh}/verify`, {})).status === 200);
+    await q.prepare('UPDATE organizations SET plan = ? WHERE id = ?').run(planBefore, DEFAULT_ORG_ID);
+    await call(admin, 'DELETE', `/api/oncall/me/methods/${fresh}`);
   } finally { plans.setEnforce(false); }
+  await q.prepare('DELETE FROM contact_method_verifications WHERE method_id = ? AND org_id IN (?, ?)').run(smsId, freeOrg, proOrg);
 
   // ---- the adapter, end to end --------------------------------------------
   const sched = (await call(admin, 'POST', '/api/oncall/schedules', { name: 'Primary', timezone: 'UTC' })).j;
@@ -414,6 +465,245 @@ async function main() {
   const benView = (await call(junior, 'GET', '/api/oncall/me')).j;
   chk('another person sees none of these — a number is visible only to its owner',
     benView.methods.length === 0, JSON.stringify(benView.methods));
+
+  // ---- three ways the personal routes could be made to work for somebody else
+  // A fresh session: the per-session API limiter is a 60-token burst and this
+  // section fires more than that at once on purpose.
+  const anna2 = await login(anna.email);
+
+  // (1) The try counter under PARALLEL guesses. Read-compare-increment let every
+  // request of a burst read "0 of 5"; six digits fall to a few thousand of them.
+  await unverify(smsId);
+  await q.prepare(`UPDATE contact_methods SET verify_hash = ?, verify_expires_at = ?, verify_tries = 0, verify_org_id = ?
+    WHERE id = ?`).run(sha256('424242'), now() + 600000, DEFAULT_ORG_ID, smsId);
+  const guesses = await Promise.all(Array.from({ length: 30 }, (_, i) =>
+    call(anna2, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: String(100000 + i) })));
+  const looked = guesses.filter((g) => g.status === 400).length;
+  chk('thirty guesses sent at once get FIVE looks at the code, not thirty', looked === 5,
+    `${looked} answered "wrong code", statuses ${[...new Set(guesses.map((g) => g.status))].join('/')}`);
+  chk('…and the counter says five', (await methodRow(smsId)).verify_tries === 5, String((await methodRow(smsId)).verify_tries));
+  chk('…so the right code is refused as well, as after five sequential tries',
+    (await call(anna2, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: '424242' })).status === 429);
+
+  // (2) How many codes one person may have sent. Each is an SMS to a number
+  // nobody has proven, through a provider somebody pays for.
+  gateway.length = 0;
+  const sends = [];
+  for (let i = 0; i < 5; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    sends.push((await call(anna2, 'POST', `/api/oncall/me/methods/${smsId}/verify`, {})).status);
+  }
+  const sentOk = sends.filter((x) => x === 200).length;
+  chk('asking for code after code runs into a per-person limit', sends.includes(429) && sentOk <= 3, sends.join(','));
+  chk('…and a refused request sent no SMS', gateway.filter((g) => g.kind === 'sms').length === sentOk,
+    `${gateway.length} sent for ${sentOk} accepted`);
+  await q.prepare('UPDATE contact_methods SET verify_hash = NULL WHERE id = ?').run(smsId);
+  await reverify(smsId);
+
+  // (3) An API key is not a person. It acts as whoever created it, so on /me it
+  // read THEIR numbers and could add a method of its own to THEIR alert path.
+  const apiKey = `ock_${'k'.repeat(40)}`;
+  await q.prepare(`INSERT INTO api_keys (org_id, name, prefix, key_hash, scopes, role, active, created_by, created_at)
+    VALUES (?, 'automation', 'ock_kkkk', ?, 'api', 'admin', 1, ?, ?)`).run(DEFAULT_ORG_ID, sha256(apiKey), anna.id, now());
+  const viaKey = async (method, p, body) => {
+    const r = await fetch(BASE + p, { method, headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: body !== undefined ? JSON.stringify(body) : undefined });
+    return { status: r.status, j: await r.json().catch(() => null) };
+  };
+  chk('the key is a working API key: it reads the organization\'s schedules',
+    (await viaKey('GET', '/api/oncall/schedules')).status === 200);
+  const meViaKey = await viaKey('GET', '/api/oncall/me');
+  chk('…but it does not read its creator\'s contact methods', meViaKey.status === 403 && !JSON.stringify(meViaKey.j).includes('methods'),
+    `${meViaKey.status} ${JSON.stringify(meViaKey.j).slice(0, 120)}`);
+  const methodsBefore = Number((await q.prepare('SELECT COUNT(*) c FROM contact_methods WHERE user_id = ?').get(anna.id)).c);
+  const addViaKey = await viaKey('POST', '/api/oncall/me/methods', { kind: 'email', address: 'attacker@example.com' });
+  chk('…nor add one to their alert path', addViaKey.status === 403
+    && Number((await q.prepare('SELECT COUNT(*) c FROM contact_methods WHERE user_id = ?').get(anna.id)).c) === methodsBefore,
+    `${addViaKey.status}`);
+  chk('…nor delete one', (await viaKey('DELETE', `/api/oncall/me/methods/${smsId}`)).status === 403 && !!(await methodRow(smsId)));
+
+  // ---- a verification belongs to the ORGANIZATION (migration 046) ---------
+  // The code is sent by one organization's provider on that organization's
+  // plan, and on `webhook` the organization reads the code ITSELF. Its proof is
+  // good for its own alerts — before 046 it was good for the account in every
+  // organization, so A could make B's provider ring (and bill B for) a stranger.
+  const resetLimiters = require('./src/routes/oncall')._resetLimiters;
+  const orgB = await mkOrg('Second');
+  const orgC = await mkOrg('Webhooked');
+  await addMembership(anna.id, orgB, 'admin');
+  await addMembership(anna.id, orgC, 'admin');
+  // The community edition has no org switcher, but the session's active org is
+  // honoured all the same — which is all these checks need.
+  const inOrg = async (orgId) => {
+    const sess = await login(anna.email);
+    await q.prepare('UPDATE sessions SET active_org_id = ? WHERE id = ?').run(orgId, sess.cookie.split('=')[1]);
+    return sess;
+  };
+  const annaA = await inOrg(DEFAULT_ORG_ID);
+  const annaB = await inOrg(orgB);
+  const annaC = await inOrg(orgC);
+  chk('a second session really acts in organization B (its provider is not configured yet)',
+    (await call(annaB, 'GET', '/api/admin/telephony')).j.configured === false);
+  await call(annaB, 'PUT', '/api/admin/telephony', { provider: 'webhook', webhookUrl: `${STUB}/send-b`, secret: 'b-secret' });
+  await call(annaC, 'PUT', '/api/admin/telephony', { provider: 'webhook', webhookUrl: `${STUB}/send-c`, secret: 'c-secret' });
+
+  const gateA = await contacts.usable(await methodRow(smsId), DEFAULT_ORG_ID);
+  const gateB = await contacts.usable(await methodRow(smsId), orgB);
+  chk('verified in A → usable in A', gateA.ok === true, JSON.stringify(gateA));
+  chk('the same number is NOT usable in B, where nobody verified it', gateB.ok === false, JSON.stringify(gateB));
+  chk('…and the reason says so in words B can act on', /not verified for this organization/.test(gateB.reason || ''), gateB.reason);
+  chk('…without telling B anything about the person\'s other organizations',
+    !/another|elsewhere|other org/i.test(gateB.reason || ''), gateB.reason);
+  const meB = (await call(annaB, 'GET', '/api/oncall/me')).j.methods.find((m) => m.id === smsId);
+  chk('the owner\'s screen in B says it needs verifying HERE', !!meB && meB.needsVerification === true && meB.verifiedAt === null,
+    JSON.stringify(meB));
+  chk('…and that it is verified elsewhere (to its owner only)', !!meB && meB.verifiedElsewhere === true);
+  chk('…with the same reason the delivery log would give', !!meB && /not verified for this organization/.test(meB.blockedReason || ''));
+  const meA = (await call(annaA, 'GET', '/api/oncall/me')).j.methods.find((m) => m.id === smsId);
+  chk('the owner\'s screen in A says it is verified', !!meA && meA.needsVerification === false
+    && meA.verifiedAt === await verifiedAtIn(smsId, DEFAULT_ORG_ID) && meA.blockedReason === null, JSON.stringify(meA));
+
+  // An alert in B, with the sms rule from above as the person's only method.
+  const schedB = (await call(annaB, 'POST', '/api/oncall/schedules', { name: 'B primary', timezone: 'UTC' })).j;
+  await call(annaB, 'PUT', `/api/oncall/schedules/${schedB.id}/layers`, {
+    layers: [{ rotation: 'weekly', handoffAt: now() - 86400000, participants: [anna.id] }],
+  });
+  const polB = (await call(annaB, 'POST', '/api/oncall/policies', {
+    name: 'B loud', steps: [{ timeoutM: 5, targets: [{ kind: 'schedule', refId: String(schedB.id) }] }],
+  })).j;
+  const raiseInB = async () => {
+    const c = await mkCase(90, orgB);
+    const a = (await call(annaB, 'POST', '/api/oncall/alerts', { subjectKind: 'case', subjectId: c, policyId: polB.id })).j;
+    let n = null;
+    for (let i = 0; i < 40 && !n; i++) {
+      // eslint-disable-next-line no-await-in-loop
+      await tick();
+      // eslint-disable-next-line no-await-in-loop
+      n = (await notifsFor(a.id)).find((x) => x.channel === 'sms') || null;
+    }
+    return { a, n };
+  };
+  gateway.length = 0;
+  const skipped = await raiseInB();
+  chk('an alert in B is raised', !!skipped.a && !!skipped.a.id, JSON.stringify(skipped.a));
+  chk('…the sms delivery is SKIPPED in B\'s notification log, with the reason',
+    !!skipped.n && skipped.n.ok === 0 && /not verified for this organization/.test(skipped.n.error || ''),
+    JSON.stringify(skipped.n));
+  chk('…and no SMS reached any provider — a skip is only a skip if nothing was sent',
+    !gateway.some((g) => g.to === '+4915112345678'), JSON.stringify(gateway));
+
+  // A code sent through A's provider proves the number to A, not to B.
+  resetLimiters();
+  gateway.length = 0;
+  chk('a code can be sent from A', (await call(annaA, 'POST', `/api/oncall/me/methods/${smsId}/verify`, {})).status === 200);
+  const codeA = (String((gateway[0] || {}).text).match(/(\d{6})/) || [])[1];
+  chk('…through A\'s provider', !!codeA && gateway[0]._path === '/send', JSON.stringify(gateway));
+  const crossConfirm = await call(annaB, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: codeA });
+  chk('A\'s code cannot be confirmed in B', crossConfirm.status === 400 && /another organization/.test((crossConfirm.j || {}).error || ''),
+    `${crossConfirm.status} ${JSON.stringify(crossConfirm.j)}`);
+  chk('…and B is still not verified', sameSet(await verifiedOrgs(smsId), [DEFAULT_ORG_ID]), JSON.stringify(await verifiedOrgs(smsId)));
+  chk('…and it did not spend one of the five tries (the person only switched organization)',
+    (await methodRow(smsId)).verify_tries === 0, String((await methodRow(smsId)).verify_tries));
+  chk('confirming again in A is refused as already verified there',
+    (await call(annaA, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: codeA })).status === 409);
+
+  // Verifying in B, through B's provider.
+  resetLimiters();
+  gateway.length = 0;
+  const atA = await verifiedAtIn(smsId, DEFAULT_ORG_ID);
+  chk('a code can be sent from B', (await call(annaB, 'POST', `/api/oncall/me/methods/${smsId}/verify`, {})).status === 200);
+  chk('…through B\'s OWN provider', gateway.length === 1 && gateway[0]._path === '/send-b' && gateway[0].to === '+4915112345678',
+    JSON.stringify(gateway));
+  chk('…and the pending code records that B sent it', (await methodRow(smsId)).verify_org_id === orgB);
+  const codeB = (String((gateway[0] || {}).text).match(/(\d{6})/) || [])[1];
+  const confirmB = await call(annaB, 'POST', `/api/oncall/me/methods/${smsId}/verify/confirm`, { code: codeB });
+  chk('verifying in B works', confirmB.status === 200, `${confirmB.status} ${JSON.stringify(confirmB.j)}`);
+  chk('…and the number is now verified in A AND B', sameSet(await verifiedOrgs(smsId), [DEFAULT_ORG_ID, orgB]),
+    JSON.stringify(await verifiedOrgs(smsId)));
+  chk('…without touching A\'s verification', (await verifiedAtIn(smsId, DEFAULT_ORG_ID)) === atA);
+  chk('…so it is usable in B', (await contacts.usable(await methodRow(smsId), orgB)).ok === true);
+  gateway.length = 0;
+  const rung = await raiseInB();
+  chk('the next alert in B rings the number through B\'s provider',
+    !!rung.n && rung.n.ok === 1 && gateway.some((g) => g._path === '/send-b' && g.to === '+4915112345678'),
+    `${JSON.stringify(rung.n)} ${JSON.stringify(gateway)}`);
+
+  // An organization on `webhook` reads the code itself — the case that made this
+  // a finding. What it "proves" must stay inside it.
+  const cResp = await call(annaC, 'POST', '/api/oncall/me/methods', { kind: 'sms', address: '+49 151 77700022' });
+  const cId = cResp.j && cResp.j.id;
+  resetLimiters();
+  gateway.length = 0;
+  await call(annaC, 'POST', `/api/oncall/me/methods/${cId}/verify`, {});
+  const codeC = (String((gateway[0] || {}).text).match(/(\d{6})/) || [])[1];
+  chk('the webhook org\'s own server received the code', !!codeC && gateway[0]._path === '/send-c', JSON.stringify(gateway));
+  chk('…and could confirm it', (await call(annaC, 'POST', `/api/oncall/me/methods/${cId}/verify/confirm`, { code: codeC })).status === 200);
+  chk('a number the webhook org verified is verified ONLY there', sameSet(await verifiedOrgs(cId), [orgC]),
+    JSON.stringify(await verifiedOrgs(cId)));
+  chk('…usable for its own alerts', (await contacts.usable(await methodRow(cId), orgC)).ok === true);
+  chk('…and for nobody else\'s: not in A', (await contacts.usable(await methodRow(cId), DEFAULT_ORG_ID)).ok === false);
+  chk('…not in B', (await contacts.usable(await methodRow(cId), orgB)).ok === false);
+  const meAc = (await call(annaA, 'GET', '/api/oncall/me')).j.methods.find((m) => m.id === cId);
+  chk('in A the owner is told to verify it here too', !!meAc && meAc.needsVerification === true && meAc.verifiedElsewhere === true,
+    JSON.stringify(meAc));
+  await call(annaC, 'DELETE', `/api/oncall/me/methods/${cId}`);
+  chk('deleting the number deletes its verifications', (await verifiedOrgs(cId)).length === 0);
+
+  // ---- migration 046 on data that predates it ------------------------------
+  // A fresh database is stamped past 046 and never runs it, so this is the only
+  // place the file production runs is executed. The old world is rebuilt first:
+  // no table, no column, and verifications that live on the method row.
+  await q.exec('DROP TABLE contact_method_verifications');
+  await q.exec('ALTER TABLE contact_methods DROP COLUMN verify_org_id');
+  chk('the fixture really is the old world', !(await columnExists('contact_method_verifications', 'org_id'))
+    && !(await columnExists('contact_methods', 'verify_org_id')));
+  const mHome = await mkOrg('MigHome');
+  const mOther = await mkOrg('MigOther');
+  const mDecoy = await mkOrg('MigDecoy');
+  const lena = await mkUser('lena@e2e.test', 'admin', mHome);
+  await addMembership(lena.id, mOther, 'admin');
+  await addMembership(lena.id, mDecoy, 'admin');
+  const T = now() - 3 * 86400000;
+  const legacy = async (kind, number, verifiedAt, extra = {}) => {
+    const enc = contacts.encodeAddress(kind, number);
+    return Number(await q.prepare(`INSERT INTO contact_methods (user_id, kind, address, encrypted, label, verified_at,
+        verify_hash, verify_expires_at, created_at) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)`)
+      .insert(lena.id, kind, enc.address, enc.encrypted, verifiedAt, extra.hash || null, extra.expires || null, T - 1000));
+  };
+  const audit = (userId, kind, orgId, ts) => q.prepare(`INSERT INTO audit_log (org_id, ts, user_id, action, detail)
+    VALUES (?, ?, ?, 'contact_method_verified', ?)`).run(orgId, ts, userId, kind);
+  const s1 = await legacy('sms', '+4915100000001', T);                  // audited in mOther
+  await audit(lena.id, 'sms', mOther, T + 3);
+  await audit(lena.id, 'voice', mDecoy, T + 1);                          // closer, but the wrong kind
+  await audit(ben.id, 'sms', mDecoy, T + 2);                             // closer, but somebody else
+  const s2 = await legacy('voice', '+4915100000002', T + 100000);        // no audit row survives
+  const s3 = await legacy('sms', '+4915100000003', T + 200000);          // only an audit row days away
+  await audit(lena.id, 'sms', mOther, T + 200000 + 2 * 86400000);
+  const s4 = await legacy('sms', '+4915100000004', null, { hash: sha256('111111'), expires: now() + 600000 });
+  const p1 = await legacy('push', '{"endpoint":"https://push.example/x","keys":{"p256dh":"a","auth":"b"}}', T);
+  await q.exec(fs.readFileSync(path.join(__dirname, 'src/migrations/046-contact-verification-per-org.sql'), 'utf8'));
+  chk('046 creates the table and the column on an existing database',
+    await columnExists('contact_method_verifications', 'org_id') && await columnExists('contact_methods', 'verify_org_id'));
+  chk('a verification still in the audit trail goes to the org it was done in — not the home org, not every org',
+    sameSet(await verifiedOrgs(s1), [mOther]), JSON.stringify(await verifiedOrgs(s1)));
+  chk('…and keeps its original time', (await verifiedAtIn(s1, mOther)) === T);
+  chk('one with no surviving record goes to the home organization', sameSet(await verifiedOrgs(s2), [mHome]),
+    JSON.stringify(await verifiedOrgs(s2)));
+  chk('an audit row days away from the verification is not taken as its record', sameSet(await verifiedOrgs(s3), [mHome]),
+    JSON.stringify(await verifiedOrgs(s3)));
+  chk('an unverified number gets no verification', (await verifiedOrgs(s4)).length === 0);
+  chk('…and its pending code (no organization recorded) is spent', (await methodRow(s4)).verify_hash === null);
+  chk('the account-wide timestamp is cleared for sms/voice',
+    (await methodRow(s1)).verified_at === null && (await methodRow(s2)).verified_at === null);
+  chk('…and left alone for push, which needs no verification',
+    Number((await methodRow(p1)).verified_at) === T && (await verifiedOrgs(p1)).length === 0);
+  chk('after the migration the number rings in the org that verified it', (await contacts.usable(await methodRow(s1), mOther)).ok === true);
+  chk('…and not in the person\'s other organizations', (await contacts.usable(await methodRow(s1), mHome)).ok === false
+    && (await contacts.usable(await methodRow(s1), mDecoy)).ok === false);
+  let twice = true;
+  try { await q.exec(fs.readFileSync(path.join(__dirname, 'src/migrations/046-contact-verification-per-org.sql'), 'utf8')); } catch { twice = false; }
+  chk('046 can run twice and changes nothing the second time', twice
+    && sameSet(await verifiedOrgs(s1), [mOther]) && sameSet(await verifiedOrgs(s2), [mHome]));
 
   // ---- report --------------------------------------------------------------
   stub.close();

@@ -32,7 +32,13 @@ const finishEvent = q.prepare(`UPDATE events SET status = 'finished', finished_a
 const findOpenCase = q.prepare("SELECT id, note FROM cases WHERE event_id = ? AND status != 'closed'");
 const assignCase = q.prepare(`UPDATE cases SET assigned_user_id = ?,
   status = CASE WHEN status = 'open' THEN 'assigned' ELSE status END WHERE id = ?`);
-const userExists = q.prepare('SELECT id FROM users WHERE id = ? AND active = 1');
+// An assignee is somebody in the organization the automation belongs to. The
+// lookup used to ask only whether the account EXISTS, so a rule could name the
+// id of a user in another organization and every matching case was handed to
+// them — their name in this organization's case list, a case nobody here can
+// see as assigned to a colleague.
+const memberOf = q.prepare(`SELECT u.id FROM users u JOIN memberships m ON m.user_id = u.id
+  WHERE u.id = ? AND u.active = 1 AND m.org_id = ?`);
 
 // per-org cache of parsed automations; invalidated by the CRUD routes
 const cache = new Map();
@@ -90,7 +96,7 @@ async function runAssignCase(auto, params, ev) {
   // automation that had worked before the uuid migration failing with a message
   // that blamed the configuration (CLAUDE.md § Identity keys).
   const userId = params.userId;
-  if (!isId(userId) || !(await userExists.get(userId))) return { ok: false, detail: 'assign_case: unknown user' };
+  if (!isId(userId) || !(await memberOf.get(userId, auto.orgId))) return { ok: false, detail: 'assign_case: unknown user' };
   const c = await findOpenCase.get(ev.id);
   if (!c) return { ok: true, detail: 'assign_case: no open case for event — skipped' };
   await assignCase.run(userId, c.id);

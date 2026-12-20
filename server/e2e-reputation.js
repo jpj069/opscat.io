@@ -500,6 +500,17 @@ async function main() {
   chk('a delegated host contributes no listing findings',
     mixed.found.every((f) => !f.subject.includes('outlook.com')));
 
+  // The MX record belongs to the target domain, i.e. to whoever owns it. Without
+  // a bound, a few hundred names that each run into the timeout hold the run —
+  // and its place in the tick — for as long as their owner likes.
+  let mxNamesAsked = 0;
+  await reputation.checkMxHosts({ target: 'many-mx.example', kind: 'domain' }, 50, {
+    resolveMx: async () => Array.from({ length: 200 }, (_, n) => ({ exchange: `mx${n}.slow.example`, priority: n })),
+    resolve4: async () => { mxNamesAsked += 1; const e = new Error('nx'); e.code = 'ENOTFOUND'; throw e; },
+  });
+  chk('a domain with 200 MX names has ten of them looked at, best priority first',
+    mxNamesAsked === 10, String(mxNamesAsked));
+
   // ── 12c. the configured resolver must actually be used ───────────────────
   // Shipped once with OPSCAT_REPUTATION_DNS=unbound (a compose service NAME).
   // Node's setServers() takes addresses only, so every call threw

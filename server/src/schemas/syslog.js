@@ -123,6 +123,11 @@ const TunnelLogsBody = z.object({
     'The INNER source address the packet arrived from. Asserted by the gateway, which is '
     + 'trusted infrastructure; the tenant is resolved from it server-side so the gateway '
     + 'never holds any tenant\'s credential.' }),
+  endpointId: handled({ type: 'number', description:
+    'The endpoint that held `sourceIp` in the gateway\'s peer list WHEN THE LINES ARRIVED. '
+    + 'When present, the batch is refused (404) unless that endpoint still holds the address, '
+    + 'so lines buffered across a reconcile are never attributed to the address\'s next holder. '
+    + 'Optional only so a gateway built before it existed keeps shipping.' }),
   logs: handledRequired({ type: 'array', description: 'Same shape and 500-line cap as /v1/ingest/logs.' }),
 });
 

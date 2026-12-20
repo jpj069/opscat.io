@@ -5,10 +5,14 @@
 const express = require('express');
 const q = require('./../db/shim');
 const { now, sha256, httpError } = require('../util');
+const { orgUsableSql } = require('../lib/org-state');
 
 const router = express.Router();
 
-const findByToken = q.prepare('SELECT id FROM heartbeats WHERE token_hash = ? AND enabled = 1');
+// The JOIN is the organization check (security.js `orgUsableSql`): a heartbeat
+// of a suspended organization answers exactly like an unknown one.
+const findByToken = q.prepare(`SELECT h.id FROM heartbeats h JOIN organizations o ON o.id = h.org_id
+  WHERE h.token_hash = ? AND h.enabled = 1 AND ${orgUsableSql('o')}`);
 const ping = q.prepare('UPDATE heartbeats SET last_ping_at = ?, alerted_at = NULL WHERE id = ?');
 
 router.all('/heartbeat/:token', async (req, res) => {

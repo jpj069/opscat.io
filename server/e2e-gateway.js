@@ -454,11 +454,73 @@ function frame(token, host, msg, pen = '0') {
   chk('the first tenant through the cap works', (await linesWith(ACME, 'capped first marker')) === 1);
   chk('the one past it is dropped rather than queued',
     (await linesWith(GLOBEX, 'capped second marker')) === 0);
-  await untilAsync(async () => /tokens past the cap/.test(capped.out.text), 5000);
+  /* A NUMBER, not the phrase: the line is printed whenever any counter moved and
+   * then reads "0 tokens past the cap" — which matched this check while a
+   * mutation that gave up the proven tenant's slot (so nothing was ever turned
+   * away at the cap) left the whole file green. */
+  await untilAsync(async () => /[1-9]\d* tokens past the cap/.test(capped.out.text), 5000);
   chk('...and counted out loud, never silently discarded',
-    /tokens past the cap/.test(capped.out.text));
+    /[1-9]\d* tokens past the cap/.test(capped.out.text), capped.out.text.slice(-200));
   s2.destroy();
   capped.child.kill('SIGKILL');
+
+  // ── 9. strangers cannot close the cap ────────────────────────────────────
+  /* The cap used to be a lock anybody could turn: a made-up token took a slot,
+   * was remembered as "refused" and re-checked for ever, and every real tenant
+   * after it was turned away. A stream the server has never accepted now makes
+   * room — and section 8 above is the other half: one it HAS accepted does not. */
+  const junk = `${a.j.key.slice(0, -8)}${'0'.repeat(8)}`;
+  const squat = await startGateway({ OPSCAT_MAX_TENANTS: '1' });
+  const s3 = tls.connect({ host: '127.0.0.1', port: GW_PORT, rejectUnauthorized: false });
+  await new Promise((res, rej) => { s3.once('secureConnect', res); s3.once('error', rej); });
+  s3.write(frame(junk, 'nobody', 'made-up token marker'));
+  await untilAsync(async () => /refused — ignoring it/.test(squat.out.text), 20000);
+  chk('a made-up token takes the only slot and is refused by the server',
+    /refused — ignoring it/.test(squat.out.text), squat.out.text.slice(-200));
+  s3.write(frame(a.j.key, 'core-sw-01', 'after the squatter marker'));
+  await untilAsync(async () => (await linesWith(ACME, 'after the squatter marker')) > 0, 20000);
+  chk('...and a real tenant arriving afterwards is still served',
+    (await linesWith(ACME, 'after the squatter marker')) === 1);
+  chk('...while the squatter\'s line landed nowhere',
+    (await linesWith(ACME, 'made-up token marker')) === 0 && (await linesWith(GLOBEX, 'made-up token marker')) === 0);
+  s3.destroy();
+  squat.child.kill('SIGKILL');
+
+  // ── 10. a batch in flight when the connection drops is not lost ──────────
+  /* The server here is a stub that hangs up on the first delivery and accepts
+   * the second. The batch had already been taken off the queue when the request
+   * failed, and the error branch backed off without putting it back — every
+   * line in flight during a deploy was gone, counted nowhere. */
+  const http = require('http');
+  const deliveries = [];
+  let hungUp = 0;
+  const flaky = http.createServer((rq, rs) => {
+    let body = '';
+    rq.on('data', (c) => { body += c; });
+    rq.on('end', () => {
+      if (rq.url === '/v1/collector/config') {
+        rs.setHeader('content-type', 'application/json');
+        return rs.end(JSON.stringify({ name: 'flaky', enabled: true, devicePrefix: '', batchMax: 500, flushMs: 200 }));
+      }
+      if (rq.url === '/v1/collector/logs' && hungUp === 0) { hungUp += 1; return rq.socket.destroy(); }
+      deliveries.push(body);
+      rs.setHeader('content-type', 'application/json');
+      return rs.end('{"accepted":1}');
+    });
+  });
+  await new Promise((r) => flaky.listen(0, '127.0.0.1', r));
+  onExit(() => flaky.close());
+  const flakyGw = await startGateway({ OPSCAT_URL: `http://127.0.0.1:${flaky.address().port}` });
+  const s4 = tls.connect({ host: '127.0.0.1', port: GW_PORT, rejectUnauthorized: false });
+  await new Promise((res, rej) => { s4.once('secureConnect', res); s4.once('error', rej); });
+  s4.write(frame(a.j.key, 'core-sw-01', 'in flight marker'));
+  await untilAsync(async () => deliveries.length > 0, 20000);
+  chk('the first delivery was cut off mid-request', hungUp === 1 && /ship error/.test(flakyGw.out.text));
+  chk('...and the same lines arrive on the retry instead of being lost',
+    deliveries.some((b) => b.includes('in flight marker')), JSON.stringify(deliveries).slice(0, 200));
+  s4.destroy();
+  flakyGw.child.kill('SIGKILL');
+  flaky.close();
 
   report();
 })().catch(die);

@@ -116,10 +116,24 @@ const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const FEEDS = new Map();
 const fetchLog = [];
 let feedDelayMs = 0;
+// `inFlight` counts only URLs under POOL_PREFIX: the worker-pool check needs a
+// number nothing else in the file (or the background tick) can add to.
+const POOL_PREFIX = 'https://203.0.113.77/pool-';
+let inFlight = 0;
+let inFlightPeak = 0;
 feeds.fetchFeed = async (feedType, feedUrl, cache = {}) => {
   fetchLog.push({ feedType, feedUrl, etag: cache.etag || null });
-  const entry = FEEDS.get(feedUrl);
-  if (feedDelayMs) await sleep(feedDelayMs);
+  // A feed registered as `<type> <url>` answers that type only. One URL polled
+  // as two types is a real state (a custom vendor may name any URL and any
+  // type), and with a URL-only key the stub could not tell the two apart.
+  const entry = FEEDS.get(`${feedType} ${feedUrl}`) || FEEDS.get(feedUrl);
+  const pooled = feedUrl.startsWith(POOL_PREFIX);
+  if (pooled) { inFlight += 1; inFlightPeak = Math.max(inFlightPeak, inFlight); }
+  try {
+    if (feedDelayMs) await sleep(feedDelayMs);
+  } finally {
+    if (pooled) inFlight -= 1;
+  }
   if (!entry) return { notModified: true, etag: null, lastModified: null, parsed: null };
   if (entry.throws) throw new Error(entry.throws);
   // The stub honours the caller's cache the way a real 304 does, so both
@@ -1025,6 +1039,152 @@ async function main() {
   chk('…and the orphan is destroyed exactly once',
     cloud.destroyCalls.filter((c) => c.providerInstanceId === 'i-orphan').length === 1,
     JSON.stringify(cloud.destroyCalls));
+
+  // ══ 11. what a tenant can do to the SHARED poller ═══════════════════════════
+  // A custom vendor names any URL and any feed type, and the poller fetches each
+  // feed once for everybody subscribed to it. Three things followed from that,
+  // none of them visible in a response: the cache and the grouping were keyed by
+  // URL alone, so the FIRST vendor on a URL decided how it was parsed for every
+  // other organization; every due feed was fetched at once; and the RSS reader
+  // was a set of backtracking regexes over a body the publisher controls.
+  console.log('\n11. the shared poller');
+
+  // ── one URL, two feed types: two fetches, two parses, no cross-talk
+  const TWO_URL = 'https://203.0.113.60/two.json';
+  setFeed(`statuspage ${TWO_URL}`, snap('major', [{ name: 'Real', status: 'major' }], []), { etag: 'same' });
+  setFeed(`rss ${TWO_URL}`, snap('operational', [], []), { etag: 'same' });
+  // The lower id is the one a URL-only grouping would have taken the type from.
+  const T_RSS = await mkVendor(GLOBEX, { slug: 'custom-two', name: 'Two as RSS', feedType: 'rss', feedUrl: TWO_URL, intervalS: 0 });
+  const T_SP = await mkVendor(ACME, { slug: 'two-sp', name: 'Two as Statuspage', feedType: 'statuspage', feedUrl: TWO_URL, intervalS: 0 });
+  await tickUntil(async () => (await vrow(T_SP))?.status === 'major' && (await vrow(T_RSS))?.status === 'operational');
+  const twoTypes = new Set(fetchLog.filter((f) => f.feedUrl === TWO_URL).map((f) => f.feedType));
+  chk('one URL subscribed as two feed types is fetched once PER TYPE',
+    twoTypes.has('rss') && twoTypes.has('statuspage'), [...twoTypes].join(','));
+  chk('…and the statuspage vendor reads the statuspage parse', (await vrow(T_SP))?.status === 'major', (await vrow(T_SP))?.status);
+  chk('…while the other organization\'s RSS vendor reads its own', (await vrow(T_RSS))?.status === 'operational', (await vrow(T_RSS))?.status);
+  // Both answer 304 from here on (same etag), so what each vendor shows is what
+  // the cache REPLAYS — the entry a URL-only key would have shared.
+  await q.prepare('DELETE FROM vendor_components WHERE vendor_id = ?').run(T_SP);
+  await q.prepare("UPDATE vendors SET status = 'unknown' WHERE id IN (?, ?)").run(T_SP, T_RSS);
+  await tickUntil(async () => (await vrow(T_SP))?.status !== 'unknown' && (await vrow(T_RSS))?.status !== 'unknown');
+  chk('a 304 replays each type\'s OWN cached parse', (await vrow(T_SP))?.status === 'major'
+    && (await vrow(T_RSS))?.status === 'operational' && (await compNames(T_SP)) === 'Real',
+    `${(await vrow(T_SP))?.status} / ${(await vrow(T_RSS))?.status} / ${await compNames(T_SP)}`);
+  await q.prepare('UPDATE vendors SET enabled = 0 WHERE id IN (?, ?)').run(T_SP, T_RSS);
+
+  // ── the worker pool: every due feed, never more than twelve at once
+  const POOL_N = 40;
+  const poolIds = [];
+  for (let i = 0; i < POOL_N; i++) {
+    setFeed(`${POOL_PREFIX}${i}`, snap('degraded', [], []));
+    // eslint-disable-next-line no-await-in-loop
+    poolIds.push(await mkVendor(ACME, { slug: `pool-${i}`, name: `Pool ${i}`, feedUrl: `${POOL_PREFIX}${i}`, intervalS: 0 }));
+  }
+  feedDelayMs = 15;
+  const poolDone = async () => Number((await q.prepare(
+    "SELECT COUNT(*) AS n FROM vendors WHERE slug LIKE 'pool-%' AND status = 'degraded'").get()).n) === POOL_N;
+  await tickUntil(poolDone, 8000);
+  feedDelayMs = 0;
+  chk('every due feed is polled', await poolDone());
+  chk('…with no more than twelve requests in flight', inFlightPeak <= 12 && inFlightPeak > 1, `peak ${inFlightPeak}`);
+  await q.prepare("UPDATE vendors SET enabled = 0 WHERE slug LIKE 'pool-%'").run();
+
+  // ── the routes: a cap on custom vendors, a ceiling on "check now", a link that is a link
+  const CAPCO = await mkOrg('Capco', 'enterprise');
+  const capLead = await login(await mkUser('lead@capco.vendors', 'lead', CAPCO));
+  const customCount = async () => Number((await q.prepare(
+    "SELECT COUNT(*) AS n FROM vendors WHERE org_id = ? AND slug LIKE 'custom-%'").get(CAPCO)).n);
+  r = await call(capLead, 'POST', '/api/vendors', { name: 'Script Link', feedType: 'statuspage',
+    feedUrl: 'https://203.0.113.61/s.json', pageUrl: 'javascript:alert(document.domain)' });
+  chk('a custom vendor whose page link is not http(s) is refused', r.status === 400, `${r.status} ${JSON.stringify(r.j)}`);
+  chk('…and no vendor was written', (await customCount()) === 0, `${await customCount()}`);
+  r = await call(capLead, 'POST', '/api/vendors', { name: 'First Custom', feedType: 'statuspage',
+    feedUrl: 'https://203.0.113.61/a.json', pageUrl: 'https://203.0.113.61/' });
+  chk('an ordinary custom vendor is still accepted', r.status === 200 || r.status === 201, `${r.status} ${JSON.stringify(r.j)}`);
+  const capVendorId = r.j && r.j.id;
+  for (let i = 0; i < 49; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    await mkVendor(CAPCO, { slug: `custom-fill-${i}`, name: `Fill ${i}`, feedUrl: `https://203.0.113.62/${i}.json`, enabled: false });
+  }
+  r = await call(capLead, 'POST', '/api/vendors', { name: 'One Too Many', feedType: 'statuspage',
+    feedUrl: 'https://203.0.113.61/b.json' });
+  chk('the fifty-first custom vendor is refused', r.status === 400 && /limit/.test(JSON.stringify(r.j)), `${r.status} ${JSON.stringify(r.j)}`);
+  chk('…and the organization still has fifty', (await customCount()) === 50, `${await customCount()}`);
+  r = await call(capLead, 'POST', '/api/vendors', { slug: 'onepassword' });
+  chk('a catalog vendor is not a custom one and still subscribes at the cap',
+    r.status === 200 || r.status === 201, `${r.status} ${JSON.stringify(r.j)}`);
+
+  // `call` retries a 429, which is right for the session limiter and wrong here:
+  // this 429 is the answer under test.
+  const pollOnce = async () => {
+    const res = await fetch(`${BASE}/api/vendors/${capVendorId}/poll`, {
+      method: 'POST', headers: { cookie: capLead.cookie, 'X-OpsCat-CSRF': capLead.csrf, 'Content-Type': 'application/json' },
+    });
+    return { status: res.status, j: await res.json().catch(() => null) };
+  };
+  const pollUrl = 'https://203.0.113.61/a.json';
+  const pollsBefore = fetches(pollUrl);
+  const pollAnswers = [];
+  for (let i = 0; i < 22; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    pollAnswers.push(await pollOnce());
+  }
+  chk('twenty manual checks in a minute go through', pollAnswers.slice(0, 20).every((a) => a.status === 200),
+    pollAnswers.slice(0, 20).map((a) => a.status).join(','));
+  chk('the twenty-first is refused with a 429 that says why',
+    pollAnswers[20].status === 429 && /manual checks/.test(JSON.stringify(pollAnswers[20].j)),
+    `${pollAnswers[20].status} ${JSON.stringify(pollAnswers[20].j)}`);
+  chk('…and a refused check fetched nothing', fetches(pollUrl) - pollsBefore === 20, `${fetches(pollUrl) - pollsBefore}`);
+  r = await call(lead, 'POST', `/api/vendors/${K}/poll`);
+  chk('the ceiling is per organization: another one checks normally', r.status === 200, `${r.status}`);
+
+  // ── the RSS reader: linear, bounded, and it hands back links that are links
+  const rss = (items) => `<?xml version="1.0"?><rss><channel><title>Status</title>${items}</channel></rss>`;
+  // The reader keeps only RECENT, unresolved items, so the fixtures are dated now.
+  const rssNow = new Date().toUTCString();
+  const atomNow = new Date().toISOString();
+  let parsedRss = feeds.parse('rss', rss(
+    '<item><title><![CDATA[API errors &amp; delays]]></title><link>https://203.0.113.63/i/1</link>'
+    + `<guid>g-1</guid><pubDate>${rssNow}</pubDate><description>Investigating</description></item>`
+    + '<item><title>Login failures</title><link>javascript:alert(1)</link><guid>g-2</guid>'
+    + `<pubDate>${rssNow}</pubDate><description>Identified</description></item>`));
+  chk('an RSS feed still parses: both items, in order', parsedRss.incidents.length === 2
+    && parsedRss.incidents[0].remoteId === 'g-1', JSON.stringify(parsedRss.incidents.map((i) => i.remoteId)));
+  chk('…CDATA and entities in a title are decoded', parsedRss.incidents[0].title === 'API errors & delays', parsedRss.incidents[0].title);
+  chk('…an http(s) item link is kept', parsedRss.incidents[0].url === 'https://203.0.113.63/i/1', String(parsedRss.incidents[0].url));
+  chk('…and a javascript: link is dropped rather than stored for somebody to click',
+    parsedRss.incidents[1].url === null, String(parsedRss.incidents[1].url));
+  parsedRss = feeds.parse('rss', '<feed xmlns="http://www.w3.org/2005/Atom"><title>S</title>'
+    + '<entry><id>tag:a,1</id><title>Elevated latency</title><link rel="alternate" href="https://203.0.113.63/a/1"/>'
+    + `<updated>${atomNow}</updated><summary>Monitoring</summary></entry></feed>`);
+  chk('an Atom feed reads the link from the href attribute', parsedRss.incidents.length === 1
+    && parsedRss.incidents[0].url === 'https://203.0.113.63/a/1', JSON.stringify(parsedRss.incidents));
+  // Each of these took the old reader tens of seconds to minutes — on the one
+  // event loop every tenant shares. The budget is generous on purpose: what is
+  // being told apart is milliseconds from "the process is gone".
+  const hostile = {
+    'unclosed <item> tags': '<rss><channel>' + '<item>'.repeat(200000),
+    'a title that never closes': '<rss><channel><item><title>' + 'a'.repeat(1500000),
+    'a million nested CDATA openers': '<rss><channel><item><title>' + '<![CDATA['.repeat(150000),
+    'attributes without end': '<rss><channel><item><link ' + 'a="b" '.repeat(250000),
+    'angle brackets only': '<'.repeat(1500000),
+  };
+  for (const [label, body] of Object.entries(hostile)) {
+    const t0 = Date.now();
+    let threw = null;
+    let out = null;
+    try { out = feeds.parse('rss', body); } catch (e) { threw = e.message; }
+    const ms = Date.now() - t0;
+    chk(`a hostile feed (${label}) is answered inside the budget`, ms < 1500, `${ms}ms`);
+    chk(`…and yields a bounded result or a refusal, never a hang`,
+      threw !== null || (out && Array.isArray(out.incidents) && out.incidents.length <= 50),
+      threw || `${out && out.incidents.length} incidents`);
+  }
+  const longOne = feeds.parse('rss', rss(`<item><title>${'T'.repeat(5000)}</title><guid>${'G'.repeat(5000)}</guid>`
+    + `<link>https://203.0.113.63/i/2</link><pubDate>${rssNow}</pubDate></item>`));
+  chk('a title and an id from a feed are cut to what the columns were sized for',
+    longOne.incidents.length === 1 && longOne.incidents[0].title.length <= 300 && longOne.incidents[0].remoteId.length <= 300,
+    `${longOne.incidents[0]?.title.length} / ${longOne.incidents[0]?.remoteId.length}`);
 
   report();
 }

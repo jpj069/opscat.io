@@ -106,15 +106,15 @@ Super-admins may target any org with `?org=<id>` or the `X-OpsCat-Org` header.
 
 | Method & path | Body | Notes |
 |---|---|---|
-| POST `/api/auth/login` | `{email, password}` | → `{user, csrf}`; sets session cookie. An account with **no password** (link-invited, or reset by an admin) is refused here whatever is sent |
+| POST `/api/auth/login` | `{email, password}` | → `{user, csrf}`; sets session cookie. An account with **no password** (link-invited, a signup, or reset by an admin) is refused here whatever is sent. `403 your account is awaiting approval` after a CORRECT password when every organization the account belongs to is still `pending` — said only to somebody who has just proven the password, so it reveals nothing about which addresses exist |
 | POST `/api/auth/magic-link` | `{email}` | always `{ok:true}`; sends sign-in link via the configured transport. `GET /api/plans` → `auth.mail` says whether there is one — the login screen hides the tab without it |
-| POST `/api/auth/magic-login` | `{token}` | consumes a sign-in **or** activation token → `{user, csrf, invited}`. `invited:true` marks an activation (7-day invite token), so the app offers "set a password" once |
+| POST `/api/auth/magic-login` | `{token}` | consumes a sign-in, activation **or join** token → `{user, csrf, invited, joined?}`. `invited:true` marks an activation (7-day invite token), so the app offers "set a password" once. A **join** token (an existing account invited into an organization) creates the membership here, opens the session in that organization and answers `joined: "<organization name>"`; `403 this invitation is no longer valid` when the organization is gone, suspended or pending, `402` when it has no free seat — both BEFORE the link is spent, so it works once there is room |
 | POST `/api/auth/change-password` | `{currentPassword?, newPassword}` | min 12 chars; `currentPassword` not required while a forced change (`mustChangePassword`) is pending, nor on an account that has none yet (`hasPassword:false`) |
 | GET `/api/auth/me` | — | current user + csrf (role reflects the active org) |
-| GET `/api/auth/orgs` | — | the caller's orgs → `{activeOrgId, orgs:[{orgId,name,slug,plan,role,onboardingDone}]}` |
-| POST `/api/auth/switch-org` | `{orgId}` | **cloud only** — set the session's active org (caller must be a member) |
+| GET `/api/auth/orgs` | — | the caller's orgs → `{activeOrgId, orgs:[{orgId,name,slug,plan,role,onboardingDone,pending}]}`. `pending:true` = the organization is waiting for a platform operator's approval and cannot be entered |
+| POST `/api/auth/switch-org` | `{orgId}` | **cloud only** — set the session's active org (caller must be a member). `403` for an organization that is `pending` or `suspended` (super-admins excepted) |
 | POST `/api/auth/logout` | — | |
-| POST `/api/auth/signup` | `{orgName, name, email, password}` | EE + signups open — creates organization + owner |
+| POST `/api/auth/signup` | `{name, email, orgName?}` | EE + signups open + a mail transport (otherwise `403`). **Always `202 {ok:true, pending}` and never a session** — see *Signup approval* below. `503` while the approval queue is full |
 | GET `/api/auth/github` | — | GitHub login (community feature); `…/github/callback` completes — requires a verified GitHub e-mail |
 | GET `/api/auth/google` | — | Google login (cloud); `…/google/callback` completes the flow |
 | GET `/api/auth/microsoft` | — | Microsoft / Entra ID login (cloud); `…/microsoft/callback` completes the flow |
@@ -126,10 +126,68 @@ A verified social login retires a pending admin-issued temporary password: the
 account adopts the provider, `mustChangePassword` is cleared and password login
 stays disabled until an admin issues a new reset.
 
+**Signup approval (cloud, `OPSCAT_SIGNUP_APPROVAL`, default on).** A self-service
+signup creates the organization in status **`pending`** and hands over nothing: no
+session, no password (the form has no password field), no token, no mail to the
+address. Platform super-admins are mailed a link to the organization in the console.
+Until one of them approves it:
+
+- `POST /api/auth/signup` answers `202 {ok:true, pending:true}` for EVERY well-formed
+  address — a new one, one that is already pending, one that already has an account
+  (that owner gets a "you already have an account" mail instead). There is no `409` to
+  enumerate addresses with.
+- A social signup (Google / Microsoft) lands on `/app/login?notice=pending` without a
+  cookie; a later sign-in attempt with that provider lands on `?error=pending`.
+- `POST /api/auth/magic-link` answers `{ok:true}` as always and sends nothing;
+  `POST /api/auth/magic-login` and a Bearer token answer `403`.
+- `requireSession` refuses any session in a non-`active` organization with
+  `403 organization pending approval` — the backstop for a session that should not
+  exist. A member of several organizations is moved into one that IS usable instead of
+  being refused.
+
+On approval (`POST /api/superadmin/orgs/:id/approve`) a password-less owner is mailed a
+single-use **activation link** (7 days) — which is also the first proof that the
+address is theirs; a social owner is mailed "sign in with <provider>". With approval
+switched off (`OPSCAT_SIGNUP_APPROVAL=0`) the organization is `active` at once, and
+the owner still gets in only through that mailed link.
+
+**Allowances and refusals a client should expect.** Everything below is per
+organization unless it says otherwise; a `429` carries an `error` string saying which
+allowance it was. The daily ones reset at 00:00 UTC and survive a restart (written
+behind to the database every minute and on shutdown); the per-minute ones start over
+with the process. The community edition applies the rate limits but none of the plan
+allowances.
+
+| Where | Answer | When |
+|---|---|---|
+| `/v1/ingest/events`, the webhook and Sentry receivers | `429` | `ingestEventsPerDay` of the plan is spent (5,000 / 50,000 / 500,000 / unlimited) |
+| every `/v1/*` credential (API key, agent token, probe key, heartbeat, collector) | `403 organization not available` | the organization is suspended or pending |
+| alert e-mail, status-page confirm and notification mail | not sent; the notification log says `daily e-mail allowance reached` | `mailsPerDay` recipients of the plan are spent (100 / 1,000 / 5,000 / 25,000); a batch that does not fit is refused whole |
+| `POST /api/synthetics/run` | `429` | more than 4 a minute |
+| `POST /api/reputation/assets/:id/run`, `POST /api/reputation/discover` | `429 too many lookups` | more than 10 a minute, shared between both; a private or reserved address is `400` (skipped with a reason in a bulk add) |
+| `POST /api/admin/ai/test`, `POST /api/admin/voice/test` | `429` | more than 6 a minute |
+| `/api/oncall/me/*` | `403` for an API key | personal settings need a signed-in person; a verification code is sent at most once a minute, and verifying a phone needs the plan that includes the channel (`402`) |
+| `POST /api/incidents`, `POST /api/cases/:id/promote` | `400 assignee must be a member of this organization` | `assigneeId` names somebody else |
+| `POST /api/admin/status-pages/:id/domain` | `409 {error, record}` | another organization holds an UNVERIFIED claim on the domain: publish the returned TXT record and call again to take it over. A verified domain is `already in use` |
+| a status page on a custom domain or slug | `404` | its organization is suspended or pending |
+| Bridge: breakouts, transcription | `409` at 20 breakouts per room; `429` past the transcription rate, or past the daily allowance on the platform's speech key (bring your own key to continue) |
+| `/api/room` audio chunk | `413` | larger than 1 MB |
+| `POST /oauth/register` (MCP) | `400` | more than 10 redirect URIs, one longer than 500 characters, or a browser-executable scheme |
+| `PATCH/POST /api/syslog/endpoints` with a tunnel peer key | `409` | the key is already registered (`peer_pubkey` is unique, migration 045) |
+| `POST /v1/tunnel/logs` (gateway) | `404` | the batch names an `endpointId` that no longer holds the source address — the gateway drops it instead of attributing it to the next holder |
+| `POST /api/oncall/me/methods/:id/verify/confirm` | `400 this code was sent for another organization` | the code was requested in another organization; no try is spent. `409` only when THIS organization already verified the number |
+| `POST/PATCH /api/synthetics/checks` | `400 a managed Sensor Agent may not probe a private address` | the check is pinned to a managed Sensor Agent and its target is a private literal |
+| `POST /oauth/token` (`refresh_token`) | `400 invalid_grant`, the whole grant revoked | a refresh token that was already rotated is presented again — except within 60 s while its successors are unused, where it rotates again (audited `mcp.refresh_reuse`) |
+| a provider's refusal (AI, speech, SMS/voice, Telegram, Pushover, Web Push, billing) | a fixed phrase plus the provider's machine code | never the provider's response body |
+| a classifier rule | switched to draft, audited | it could not finish one line in 25 ms during ingest |
+
 **Organizations (multi-org, cloud):** `POST /api/orgs {orgName}` lets a signed-in user
 spin up an additional organization (they become its admin) and switches the session into
 it — gated by the current org's plan carrying the `multi_org` feature (on every plan by
-default; see `plans.js`). Adding an existing account to an org, or removing a member, is
+default; see `plans.js`). With signup approval on, a further organization is a further
+signup: it is created `pending`, the answer carries `pending:true`, the session stays
+where it is and the platform operators are mailed. A super-admin's own organizations
+need nobody's approval. Adding an existing account to an org, or removing a member, is
 done through the admin users API below.
 
 ## Ingest (`/v1`, API key scope `ingest`)
@@ -234,7 +292,11 @@ replaces itself and lets systemd restart it.
 `GET /v1/synthetics/checks` (the work list) and `POST /v1/synthetics/report` are
 in the spec. The rule behind them: a result for a check this location is not
 allowed to run is skipped **silently** rather than rejected, so a stale probe
-config cannot fail a whole batch.
+config cannot fail a whole batch. For a **managed** Sensor Agent the work list
+carries `X-OpsCat-Probe-Scope: public-only` (a header, because the body is a bare
+array that deployed agents parse as one), withholds every check whose target is a
+private literal — recording one failed result per interval with the reason
+instead — and a result for such a target from a managed node is dropped.
 
 ## UI API (`/api`, session)
 
@@ -285,7 +347,7 @@ response schema. What follows is the reasoning behind them.
   severity, components and assignee from the case (assignee defaults
   case-assignee → promoter), links the case and its event in `incident_links`, appends a case note; an open incident already linked to the case is returned with `already:true` instead of a twin. Case rows carry `incident:{id,label}|null`
 - `GET /api/admin/components` → `[{id,name,group,status,ownerId,uptimePct,days:[{day,worst}]}]`; POST/PATCH/DELETE for lead+ (`status` ∈ operational|degraded|partial|major|maintenance — but derived from open incidents, see above; `ownerId` in PATCH sets/clears the component owner (`component_owners`, feeds auto-assign), must be an org member; `group` is a free label the component carries — the set of groups IS the distinct values in use, there is no group entity, and the admin UI offers the ones already in use plus "New group…" so a typo cannot silently mint a second one. PATCH audits as `component_update` naming the facts that actually changed — it logged `component_status … → operational` for a group rename before)
-- **Status-page subscribers** (`lib/subscribers.js`, docs/INCIDENTS-V2.md slice 2) — e-mail double-opt-in, only available when a mail transport is configured AND `status_subscribers_enabled` ≠ '0'. Public: `POST /status[/:slug]/subscribe` (form) / `POST /api/status/subscribe?org=` (JSON) — honeypot + 3/min rate limit, **uniform `{ok:true}`** for new/pending/confirmed/invalid so the form cannot probe an address book; the confirm mail carries a single-use token link (48h TTL, hashed at rest). `GET /status/confirm?token=` confirms; `GET/POST /status/unsubscribe` is deliberately two-step (mail scanners GET every link) and accepts the original token or the per-mail `id`+HMAC pair. Confirmed subscribers are mailed on every transition of a **published** incident and the moment one first becomes published (`lib/incidents.setStatus`/`setPublished` — one mutation path, so the REST API and MCP behave identically); each mail carries its own unsubscribe link. Admin (lead+, addresses are PII): `GET /api/admin/status-subscribers` → `{available,enabled,confirmed,pending,rows:[{id,email,confirmedAt,createdAt}]}`, `DELETE /api/admin/status-subscribers/:id`
+- **Status-page subscribers** (`lib/subscribers.js`, docs/INCIDENTS-V2.md slice 2) — e-mail double-opt-in, only available when a mail transport is configured AND `status_subscribers_enabled` ≠ '0'. Public: `POST /status[/:slug]/subscribe` (form) / `POST /api/status/subscribe?org=` (JSON) — honeypot + 3/min rate limit, **uniform `{ok:true}`** for new/pending/confirmed/invalid so the form cannot probe an address book; the confirm mail carries a single-use token link (48h TTL, hashed at rest). `GET /status/confirm?token=` shows a page with a button and `POST /status/confirm` (`token` in the form body) confirms — a link fetched by a mail scanner subscribes nobody; `GET/POST /status/unsubscribe` is deliberately two-step (mail scanners GET every link) and accepts the original token or the per-mail `id`+HMAC pair. Confirmed subscribers are mailed on every transition of a **published** incident and the moment one first becomes published (`lib/incidents.setStatus`/`setPublished` — one mutation path, so the REST API and MCP behave identically); each mail carries its own unsubscribe link. Admin (lead+, addresses are PII): `GET /api/admin/status-subscribers` → `{available,enabled,confirmed,pending,rows:[{id,email,confirmedAt,createdAt}]}`, `DELETE /api/admin/status-subscribers/:id`
 - `GET /status[/:slug]/feed.xml` — Atom feed of the published incidents the status page shows (same payload, `.xml` beside the page URL like `.json`); XML-escaped, `<link rel="alternate">` on the page, works independently of e-mail subscriptions
 - **Status pages** (`lib/status-pages.js`, `lib/status-branding.js`, `lib/status-domains.js`, schema v18). A status page is a ROW, not an implicit per-org thing: an org has a default page (slug = the org's slug, so every pre-v18 URL still resolves) and, on Enterprise, additional ones. A page is addressable, most specific first: its own **verified domain** → the dedicated **status host** when `OPSCAT_STATUS_HOST` is set (`status.<domain>/<slug>`, every page by slug including the default one; a bare root there redirects to the origin org's page) → its **slug** (`/status/<slug>`) → the origin default (`/status`). Setting the status host does not retire the `/status` paths — a status page URL ends up in runbooks. Slugs that would shadow an application path on that host (`api`, `app`, `v1`, `assets`, …) are reserved. Worth being honest about the trade: the usual argument for a separate status host is surviving the app being down, and that only holds for separate INFRASTRUCTURE — here it is the same process, so this is naming, not resilience. **Pricing shape** (see `plans.js`): the page's IDENTITY — logo, favicon, accent, light/dark, description, support/legal links — is **ungated on every plan including Free**, because a status page is public and a Free one wearing a generic OpsCat mark advertises us badly rather than pressuring an upgrade. What is paid for is distance from OpsCat and what costs us to run: `status_domain` (pro+), `status_whitelabel` + `status_css` (business+), `status_pages_multi` (enterprise). All four are refused on WRITE with a 403 (a switch that silently does nothing is worse than one that explains itself) **and** re-checked on RENDER, so a downgrade stops the behaviour without destroying the configuration — an upgrade restores it untouched. Admin (read lead+, write admin): `GET /api/admin/status-pages` → `{pages:[…], limits:{canWhitelabel,canCustomCss,canCustomDomain,canMultiPage}, maxAssetBytes, maxCssBytes, defaultAccent}`; each page carries `resolved`, the exact object the public page renders with, so the admin preview cannot drift from the page it previews. `GET /api/admin/status-pages/slug-available?slug=` → `{slug,available,reason}` (admin; asked while the create dialog is typed in, so a taken name is known before the submit — it answers free/taken only, never which org holds it, because the slug namespace is global). `POST /api/admin/status-pages` (`{name,slug,visibility}`), `PATCH /api/admin/status-pages/:id` (`{name?,slug?,published?,visibility?,accent?,theme?,description?,supportUrl?,legalUrl?,hidePowered?,customCss?,componentIds?}`), `DELETE …/:id` (never the default page), `POST …/:id/rotate-token`. **Components:** `componentIds` is a positive subset; NO rows means *all*, so a page that shows everything keeps doing so as components are added. An incident appears on a page when it touches one of its components — or names none at all, which is how an org-wide announcement is expressed. **Private pages:** `visibility:'private'` mints an unguessable `access_token`; the page answers only for `?k=<token>` (then remembered in an httpOnly cookie so the links on the page work without carrying the secret), sends `noindex` in markup and header, and **404s rather than 403s** — a 403 would confirm that a page with that slug exists. Rotating the token is the revoke button. **Assets:** `PUT|DELETE /api/admin/status-pages/:id/asset/:kind` (`logo`|`favicon`, body `{data}` base64 or a `data:` URI, ≤512 KB — the string length bound is DERIVED from that byte limit; it was left at `isStr`'s 500-character default, so the route refused every image over ~375 bytes and the upload never worked for a real logo). Typed by **magic bytes, not by the declared type**, and SVG is refused outright: `/status/logo` can be opened directly and an SVG there would execute on the status page's own origin. Public: `GET /status[/:slug]/logo|favicon` — same-origin (no CSP `img-src` entry needed), `nosniff` + `Content-Disposition: inline`, ETag/304, 404 while unpublished or private-without-secret. An unset favicon falls back to the logo. **Custom CSS:** appended to the page's own `<style>` block, ≤20 KB, and rejected (never stripped) when it contains a closing `</style>` — that one string would turn a stylesheet field into stored XSS. **Custom domains:** `POST /api/admin/status-pages/:id/domain` `{domain}` stores it UNVERIFIED and returns the two DNS records to create; `POST …/domain/verify` looks for the TXT challenge at `_opscat-challenge.<domain>` (records are joined before comparison — a value may be split at 255 bytes) and only then sets `domain_verified_at`; `DELETE …/domain` clears it. The CNAME that routes traffic is deliberately NOT the proof: a dangling CNAME from a former owner would otherwise hand the name to whoever asks next. Our own hostnames (`baseUrl`, `gridHost`) cannot be claimed. `GET /api/public/tls-check?domain=` is Caddy's on-demand-TLS gate and answers 200 **only** for a stored, verified, plan-covered domain — answering broadly would make the deployment an open certificate mint and burn the ACME rate limit. On its own domain the page serves at that host's ROOT (`/`, `/summary.json`, `/feed.xml`, `/logo`, `/favicon`, `/subscribe`, `/report`, `/confirm`, `/unsubscribe`) and every link it prints stays on that host.
 - `GET /api/synthetics/locations` (own + visible managed incl. `booked`/`region`/`nodeStatus`; POST creates a self-hosted sensor agent → `{probeKey}` once), `POST /api/synthetics/locations/provision` (BYO-cloud: provisions into the org's own AWS/GCP account), `POST|DELETE /api/synthetics/locations/:id/book` (managed-location booking, plan quota `managedLocations`, premium = Enterprise plan), `GET|POST|DELETE /api/synthetics/cloud-credentials` (encrypted at rest, responses carry label+hint only), `GET /api/synthetics/provider-catalog`, `GET/POST/PATCH/DELETE /api/synthetics/checks` (types http|icmp|dns|tcp|traceroute; **`target` is validated on create AND on edit** — it has to be something the runner can resolve to a host, so a bare `https://`, a target with a space or a tcp port outside 1-65535 is a 400 naming what to type instead, rather than a live check that fails every interval with `invalid url` and reads as an endpoint being down. Syntax only: a single-label host (`core-switch-01`) is accepted, and whether an address may actually be probed stays with `assertPublicHost` at run time; http checks accept `assertions {status?, keyword?, jsonPath?, jsonValue?}` and record `certDaysLeft` for https — ≤14 days raises `tls_cert_expiring`. Reputation assets are not in this table at all — they have their own tables and API at `/api/reputation/*`), `GET /api/synthetics/results` (latest per check×location), `GET /api/synthetics/results/series?checkId=&locationId=&hours=`, `GET /api/synthetics/history?minutes=&buckets=` (bucketed uptime per check for the HeatBar — worst-status-wins per bucket: `ok`/`warn`/`bad`/`na`, plus `uptimePct` and avg latency per bucket), `GET /api/synthetics/results/route?locationId=`, `POST /api/synthetics/run`
@@ -306,7 +368,7 @@ response schema. What follows is the reasoning behind them.
   - `GET /a/:token` renders a confirmation page, `POST /a/:token` performs the acknowledgement. Public and session-free — the token IS the credential (32 random bytes, SHA-256 at rest, single use, 24 h). It is two-step because mail scanners fetch every link in a message; a wrong, expired and already-used token get the same answer.
   - Alert rules gained `targetType:'channel'|'policy'` + `policyId` (`/api/rules`). A `policy` rule raises an alert instead of notifying a channel — this is what makes on-call work with zero flows. Every pre-existing rule keeps its behaviour, because `channel` is the default.
   - Pipeline events raised by the chain: **`alert_exhausted`** and **`alert_undeliverable`** (both severity 85). A `policy` rule may not target those or `oncall_gap` — the refusal is recorded in the notification log.
-  - **Loud channels (slice 3).** `POST /api/oncall/me/methods` now accepts `sms` and `voice`; the number must be international format (`+4915112345678`) and is stored **encrypted**. `POST /api/oncall/me/methods/:id/verify` sends a six-digit code by SMS (hashed at rest, 15-minute TTL); `POST .../verify/confirm` `{code}` — a wrong code counts, five spend it (429), and an expired one is refused. An unverified sms/voice method is never used, and `GET /api/oncall/me` reports `blockedReason` in the same words the delivery log uses. `POST /api/oncall/me/methods/:id/test` sends a test through the REAL delivery path.
+  - **Loud channels (slice 3).** `POST /api/oncall/me/methods` now accepts `sms` and `voice`; the number must be international format (`+4915112345678`) and is stored **encrypted**. `POST /api/oncall/me/methods/:id/verify` sends a six-digit code by SMS (hashed at rest, 15-minute TTL); `POST .../verify/confirm` `{code}` — a wrong code counts, five spend it (429), and an expired one is refused. **Verification is per organization** (migration 046): the code is bound to the organization it was sent through, a confirm in another one is a `400` that spends no try, and the number rings only in organizations that verified it. `GET /api/oncall/me` reports per method `verifiedAt` (in THIS organization, else `null`) and `verifiedElsewhere` (in another organization of the same person — the UI offers "Verify here"). An unverified sms/voice method is never used, and `blockedReason` uses the same words as the delivery log. `POST /api/oncall/me/methods/:id/test` sends a test through the REAL delivery path.
   - `GET /api/oncall/me/push-key` → the VAPID public key (stored once — regenerating it silently invalidates every browser). `POST /api/oncall/me/push` `{subscription, label}` registers a browser as a `push` contact method, encrypted at rest and deduped by endpoint. On iOS Safari a subscription cannot be created at all until the site is installed to the Home Screen.
   - **The mobile app as a contact method (kind `app`).** `GET /api/oncall/me/app-push` → `{available, platforms}` — asked by the app BEFORE its permission screen; `available` is false on a server with neither an Apple key nor a push relay (`OPSCAT_PUSH_RELAY_URL`). `POST /api/oncall/me/app-push` `{platform:'ios', token, environment?:'production'|'sandbox', label?}` → 201 `{id}`, or 200 `{id, already:true}` for a token that is already registered (the app calls it at every start); 400 for a malformed token and **400 while the server cannot deliver** — a method that takes a device and rings nothing is refused, not stored. The token is encrypted at rest and shown to its owner only as its label. Remove it with `DELETE /api/oncall/me/methods/:id` (the app does on sign-out). A notification carries `{title, body, alertId, orgId, server}`: what happened, the record and severity, and enough for a tap to open that alert — never the alert's free-text note.
   - `POST /v1/push/relay` (hosted service only; 404 elsewhere) — `{device:{platform, token, environment}, notification:{title, body?, alertId?, orgId?, server?}}` → 200 `{ok:true}`, **410 `{gone:true}`** when Apple has retired the device (the sender deletes it), 502 with Apple's reason otherwise. No credential: the device token is the capability; rate-limited per sender and per device. This is how a self-hosted OpsCat reaches the app.
@@ -323,7 +385,14 @@ response schema. What follows is the reasoning behind them.
 - Public vendor grid (no auth, off by default — publish with setting `vendor_grid_published=1` or env `OPSCAT_GRID_PUBLISHED=1`): `GET /api/public/vendor-grid` → `{updatedAt, total, disrupted, counts:{total,green,warn,red}, vendors:[{slug,name,status,activeIncidents,userReports60m,uptimePct,days:[{day,worst}],pageUrl,lastCheckedAt}]}` (org 1's monitored vendors, cached 60 s; `uptimePct`/`days` come from the per-minute `vendor_days` rollup, 45-day window); HTML at `GET /vendor-grid` (query params: `view=grid|list` — list shows 45-day heatbars + uptime, `f=all|green|warn|red` filter pills), and served as the front page on the grid host (`OPSCAT_GRID_HOST`, default `radar.opscat.io` — Caddy vhost included, DNS record required). Community signal: `POST /vendor-grid/report` (form) / `POST /api/public/vendor-grid/report` (JSON) — `{slug}` + honeypot `website`; per-IP rate limit, one report per visitor per vendor per hour, salted IP hash only, pruned after 30 days; grid shows `userReports60m`, ≥5 reports/60 min raise a `vendor_reports_spike` event in org 1
 - `GET /api/superadmin/custom-vendors` (super-admin) — custom feeds across all orgs grouped by URL with org counts: the curation signal for catalog promotion (never public)
 - `GET /api/status-reports?hours=` → `{total, reports:[{ts,component,message}]}` — anonymous problem reports submitted on the public status page. Public submission: `POST /api/status/report[?org=slug]` (JSON) or the status page's own form (`POST /status/report`, `POST /status/:slug/report`, urlencoded) — `{componentId?, message?}` + honeypot field `website`; rate-limited per IP (3/min), one report per visitor per 10 min, stores only a salted IP hash. ≥ `status_reports_threshold` (default 5) reports in 15 min raise a `user_reports_spike` event (severity 75, 85 at 3× threshold, re-raised at most every 10 min)
-- `GET /api/admin/users` (lead+) lists org **members** with their per-org role. POST/PATCH admin only: POST with a known e-mail attaches that existing account to the org (multi-org, → `{added:true}`), an unknown e-mail creates a user; PATCH `{role}` sets the per-org role, `{remove:true}` drops the member from this org, `{resetPassword:true}` resets the password.
+- **An org admin is not an account admin.** `PATCH /api/admin/users/:id` with `name`,
+  `active` or `resetPassword` changes the ACCOUNT, which is one global row per e-mail
+  address — so it answers `403` unless the account is this organization's own (home
+  org here, no membership anywhere else, not a super-admin) or the caller is a
+  super-admin. `role` and `remove` are the organization's and always allowed. Before
+  this guard any org admin could attach an existing address and then deactivate,
+  rename or password-reset it everywhere.
+- `GET /api/admin/users` (lead+) lists org **members** with their per-org role. POST/PATCH admin only: POST with a known e-mail **invites** that existing account: where a mail transport is configured its owner is mailed a single-use join link (7 days) and the answer is `{invited:true, email}` — no membership exists until they open it, and nothing about the account is returned. (`{id, added:true}`, attached at once, only without a mail transport, or on a self-hosted instance whose mail failed; on the cloud a failed send is `502` and attaches nothing.) Unanswered invitations are listed by GET with `invitation:true` (address and offered role only) and withdrawn with PATCH `{revokeInvitation:true}`. An unknown e-mail creates a user; PATCH `{role}` sets the per-org role, `{remove:true}` drops the member from this org, `{resetPassword:true}` resets the password.
 
   Creating a user and resetting a password both have **two outcomes**, and the answer says which:
 
@@ -332,7 +401,7 @@ response schema. What follows is the reasoning behind them.
   | configured | `{invited:true, email}` | no password at all; a single-use activation link, valid 7 days, was mailed |
   | none | `{initialPassword}` | that password is set and `must_change_password = 1` — hand it over out of band |
   | send failed | `{initialPassword, mailFailed:true}` | same as above; the account is never left unreachable |
-  | `manual:true` in the body | `{initialPassword}` | the deliberate escape hatch — a mailbox that is not reachable yet, a shared NOC account. Only the literal `true` takes it |
+  | `manual:true` in the body | `{initialPassword}` | the deliberate escape hatch — a mailbox that is not reachable yet, a shared NOC account. Only the literal `true` takes it. **Community only**: on the cloud, where the address is arbitrary and may belong to somebody who has not signed up yet, `manual` is ignored whenever mail works (a one-time password for a stranger's address is an account waiting to be claimed) |
 
   `GET` also returns **`pending`** per row — an unused, unexpired activation link is
   outstanding. Derived from the token, not from an empty password: an SSO account has no
@@ -357,7 +426,7 @@ response schema. What follows is the reasoning behind them.
 - `POST /api/admin/pipeline/test` — `{line, sev?}` → `{match:{name,severity,target,source:'custom'|'builtin'|'syslog',pattern}|null, caseThreshold}` — runs ONE pasted line through the org's classifier chain, nothing is stored
 - `POST /api/admin/pipeline/dryrun` (admin) — `{pattern, flags?, name?, severity?, targetGroup?, hours?}` → backtests a rule against the logs already stored: `{hours, scanned, matched, shadowed, takeover, fresh, events, cases, samples:[{ts,device,line,target,replaces}], truncated, timedOut}`. Read-only — nothing is classified, stored or alerted. The three outcome counts assume the rule's real position (appended last among the custom rules, which run before the built-ins): **shadowed** = an earlier custom rule already matches, so this rule would never fire; **takeover** = a built-in or the syslog floor classifies it today; **fresh** = nothing classifies it today. `events`/`cases` are distinct dedupe keys (`name|device|target`), cases only when `severity ≥ 60`. Bounded to the newest 20 000 lines and a 2 s budget, both reported rather than silently applied
 - `GET /api/admin/scout[?status=pending|approved|dismissed]` — **Scout**: templates mined from unclassified log lines (masking + Drain-style grouping in `engine/scout.js`), ordered by frequency. Admin actions: `POST /api/admin/scout/:id/suggest` asks the org's LLM (see AI below) for `{name, severity, skip, reason}` (stored on the row); `POST …/:id/dryrun` `{targetIndex?, severity?, name?, hours?}` → `{pattern, captureGroup, tooLong}` plus the `pipeline/dryrun` counts — the generated regex is returned by the SERVER (same `templateToPattern()` that writes the rule), so the preview can never disagree with the rule; `POST …/:id/approve` `{name, severity, targetIndex?, enable?}` converts the template into a custom classifier rule (placeholder `targetIndex` becomes the capture group / event target), **as a draft** (`enabled:false`) unless `enable:true` — Scout proposes, a human switches it on under Classifiers; audited as `scout_draft` / `scout_approve`; `POST …/:id/dismiss` hides it for good (kept so it is never re-suggested). Pending templates age out after 14 days, dismissed after 90; max 500 pending per org (lowest counts evicted)
-- `GET/POST/PATCH/DELETE /api/admin/automations[/:id]` (lead+ to modify) — automation objects `{name, enabled, trigger:{event ('*'=any), severityMin}, actions:[…], cooldownM}`; action types: `{type:'close_event', raiseEvent, matchTarget?}` (lifecycle: the trigger event finishes the matching open raise event + closes its case), `{type:'assign_case', userId}`, `{type:'webhook', url}`. Max 5 actions; at most one run per event dedupe key and cooldown. `GET /api/admin/automations/runs?limit=` lists recent runs from the audit trail (action `automation_run`, system actor)
+- `GET/POST/PATCH/DELETE /api/admin/automations[/:id]` (lead+ to modify) — automation objects `{name, enabled, trigger:{event ('*'=any), severityMin}, actions:[…], cooldownM}`; action types: `{type:'close_event', raiseEvent, matchTarget?}` (lifecycle: the trigger event finishes the matching open raise event + closes its case), `{type:'assign_case', userId}` (`userId` must be a member of this organization — `400` otherwise), `{type:'webhook', url}`. Max 5 actions; at most one run per event dedupe key and cooldown. `GET /api/admin/automations/runs?limit=` lists recent runs from the audit trail (action `automation_run`, system actor)
 - `GET/PUT /api/admin/ai` (admin) — org LLM override `{baseUrl (OpenAI-compatible API root), model, apiKey (write-only, stored encrypted; '' clears)}`; GET reports `{org:{baseUrl,model,hasKey}, platformConfigured, effectiveSource:'org'|'platform'|null, effectiveModel}` — never key material. `POST /api/admin/ai/test` dry-runs a one-line prompt against the effective endpoint → `{ok, source, model, latencyMs}` or 502
 - `GET /api/admin/system`, `GET /api/admin/audit` (admin)
 
@@ -389,6 +458,31 @@ It sits beside `MAX_PER_ORG` in `lib/subscribers.js`, which counts *every* row a
 abuse bound, not a commercial one.
 
 ## Super-admin (EE, `/api/superadmin` — requires `is_super_admin`)
+
+Organizations:
+
+- `GET /api/superadmin/overview` → platform counts, incl. **`pendingOrgs`** (signups
+  waiting for a decision).
+- `GET /api/superadmin/orgs?q=` → every organization, **pending first**, each with
+  `ownerEmail`; `q` matches name, slug and owner address.
+- `GET /api/superadmin/orgs/:id` → one organization in full: `{org, origin, users,
+  usage, plan, keys, agents, checks, sessions, activity}`. `origin` is the audit row
+  the creating path wrote (how it came to exist, by whom, from which address);
+  `keys` carry prefix and scopes, never a secret. `404` for an id that is not a uuid.
+- `POST /api/superadmin/orgs/:id/approve` → `{ok, notified:[email…], mailFailed?}`.
+  Only for `pending` (`409` otherwise; two operators pressing at once produce one
+  approval and one `409`, and one mail). A mail that fails does **not** undo the
+  approval — `mailFailed:true` says the operator has to tell the owner.
+- `POST /api/superadmin/orgs/:id/reject` → `{ok, removed:[email…]}`. Only for
+  `pending`. Deletes the organization and every account that belongs nowhere else;
+  an account with another membership is kept and re-homed. Audited in the PLATFORM
+  organization, because the rejected one no longer exists.
+- `PATCH /api/superadmin/orgs/:id` (`plan`, `status`) — a `status` change on a
+  `pending` organization is a `409`: approving is its own verb because it mails the
+  owner. `POST …/impersonate` is a `409` for a pending organization too.
+- `DELETE /api/superadmin/orgs/:id` — members whose HOME organization this is, and
+  who belong to another one, are re-homed first (`users.org_id` cascades, so they
+  used to be deleted with it).
 
 Managed sensor fleet: `GET|POST /api/superadmin/platform-credentials`,
 `GET|POST|PATCH|DELETE /api/superadmin/managed-locations` (provision with the

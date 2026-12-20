@@ -804,3 +804,46 @@ Drei Details, die still danebengehen würden:
 
 **Bestehende Nodes bekommen das nicht nachträglich** (cloud-init läuft einmal);
 das Flyout sagt das an der Stelle, an der sonst die Hardware stünde.
+
+## 13. Managed Sensor Agents prüfen nur das öffentliche Internet (Agent 0.8.0)
+
+Eine Managed-Node steht in **unserem** Cloud-Account. Ein Check, der an sie
+gepinnt ist, würde sonst alles erreichen, was dieses Netz erreicht — Metadaten-
+Endpunkte, interne Adressen des Providers, andere Nodes. Der Server prüfte das
+nur für seinen eigenen Prober; der entfernte Agent prüfte gar nichts. Seit
+Dezember 2026 gilt die Regel an drei Stellen:
+
+- **Route** (`routes/synthetics.js`): ein Check mit privatem Ziel, der an einen
+  Managed Sensor Agent gepinnt wird, ist ein `400` („a managed Sensor Agent may
+  not probe a private address — assign this check to one of your own Sensor
+  Agents"). „Alle Agents" heißt explizite Zeilen aus
+  `synthetics.runnableLocationIds(orgId, {privateTarget})` — ein privates Ziel
+  läuft dann nur auf eigenen Agents. Das MCP-Tool `opscat_add_check` schreibt
+  dieselben Zeilen; es schrieb vorher **keine**, und keine Zeilen liest der
+  Scheduler als „überall".
+- **Arbeitsliste** (`routes/ingest.js`): eine Managed-Node bekommt den Header
+  `X-OpsCat-Probe-Scope: public-only` (ein Header, weil der Body ein nacktes Array
+  ist, das ausgerollte Agents als solches parsen). Ein Check mit privatem
+  Literal-Ziel wird zurückgehalten, und pro Intervall steht ein fehlgeschlagenes
+  Ergebnis mit dem Grund da — ein Check, der still nie läuft, ist der Fehler, den
+  dieses Produkt verkauft zu erkennen. Ein Ergebnis für so ein Ziel von einer
+  Managed-Node wird verworfen.
+- **Agent** (`agent/opscat-agent.js` 0.8.0): `OPSCAT_PROBE_PUBLIC_ONLY=1` (setzt
+  cloud-init für Managed-Nodes) oder der Header schaltet es ein. Dann prüft der
+  Agent **jede** Antwort eines Lookups und verbindet sich mit der geprüften
+  Adresse (kein zweiter DNS-Lookup), folgt keinem Redirect, und schützt `tcp`,
+  `dns` (auch den Resolver), `icmp` und `traceroute` genauso. Ein *Name*, der
+  privat auflöst, ist nur hier aufzuhalten — der Server sieht nur das Literal.
+  Die Adressregel des Agents ist über ein Korpus an `lib/ssrf.js` gepinnt.
+
+**Self-Update hat auf einer provisionierten Node nie funktioniert.** Die Unit
+lief mit `ProtectSystem=strict` und das Binary gehörte root — der Agent konnte
+sich nicht ersetzen. Neue Nodes bekommen `ReadWritePaths=/opt/opscat-agent` und
+ein Binary, das dem Agent-User gehört. **Bestehende Managed-Nodes müssen neu
+provisioniert werden**, um 0.8.0 zu bekommen (Stand 19.12.2026: zwei Nodes,
+AWS us-east-1 und GCP us-west2, auf 0.4.0). Bis dahin hält die Server-Hälfte;
+ein Name, der privat auflöst, kommt dort noch durch.
+
+`e2e-sensors` startet den echten Agent als Kindprozess gegen Stubs, die ihren
+Verkehr zählen — eine Ablehnung wird also auch an ihrer Abwesenheit gemessen.
+35 Mutationen, 35 getötet.

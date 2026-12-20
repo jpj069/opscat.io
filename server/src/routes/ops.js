@@ -1009,6 +1009,9 @@ route({
   if (!isStr(b.title, 200)) throw new ApiProblem(400, 'title required');
   const components = await inc.cleanComponents(req.orgId, b.components);
   if (components === null) throw new ApiProblem(400, 'bad components');
+  if (isId(b.assigneeId) && !(await userInOrg.get(b.assigneeId, req.orgId))) {
+    throw new ApiProblem(400, 'assignee must be a member of this organization');
+  }
   const row = await inc.create(req.orgId, req.user.id, {
     title: b.title, severity: clampInt(b.severity, 0, 100, 50),
     message: isStr(b.message, 2000) ? b.message : undefined,
@@ -1112,6 +1115,9 @@ route({
   if (b.title !== undefined && !isStr(b.title, 200)) throw new ApiProblem(400, 'bad title');
   const components = await inc.cleanComponents(req.orgId, b.components);
   if (components === null) throw new ApiProblem(400, 'bad components');
+  if (isId(b.assigneeId) && !(await userInOrg.get(b.assigneeId, req.orgId))) {
+    throw new ApiProblem(400, 'assignee must be a member of this organization');
+  }
   const result = await inc.promote(req.orgId, req.user.id, Number(req.params.id), {
     title: b.title, severity: Number.isFinite(b.severity) ? clampInt(b.severity, 0, 100, 50) : undefined,
     components, assigneeId: isId(b.assigneeId) ? b.assigneeId : undefined,

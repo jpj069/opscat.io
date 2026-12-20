@@ -12,8 +12,10 @@
 //    cannot perform is an escalation nobody can stop.
 const express = require('express');
 const q = require('../db/shim');
-const { now, sha256, isStr, optStr, isEmail, clampInt, isId, utcDaySql, utcDayLabel } = require('../util');
+const crypto = require('crypto');
+const { now, sha256, isStr, optStr, isEmail, clampInt, isId, utcDaySql, utcDayLabel, httpError, RateLimiter } = require('../util');
 const sec = require('../security');
+const plans = require('../plans');
 const oncall = require('../engine/oncall');
 const chain = require('../engine/alert-chain');
 const contacts = require('../lib/contacts');
@@ -26,6 +28,21 @@ const S = require('../schemas/oncall');
 
 const router = express.Router();
 router.use(sec.requireSessionOrToken);
+/* `/me/*` is a PERSON's own contact methods, push subscriptions and
+ * notification rules. An API key is not a person: it acts as whoever created
+ * it (security.js), so with the `api` scope it could read that colleague's
+ * phone numbers, add a method of its own choosing to their alert path or
+ * delete the ones they have — for as long as the key lives, and after they
+ * have left the team. A sign-in (browser session or the app's OAuth grant) is
+ * the person; a key is refused here whatever its role. */
+router.use('/me', (req, res, next) => {
+  if (req.authKind === 'apikey') return httpError(res, 403, 'personal settings need a sign-in, not an API key');
+  return next();
+});
+// What one person may make the telephony provider send, whoever pays for it:
+// a verification code is an SMS to a number nobody has proven yet.
+const verifySendLimiter = new RateLimiter({ perMinute: 1, burst: 3 });
+const testSendLimiter = new RateLimiter({ perMinute: 10, burst: 10 });
 // Mounted at /api/oncall (see index.js) — the prefix only affects the paths
 // written into the spec, never Express routing.
 const route = createRouteRegistrar(router, '/api/oncall');
@@ -650,10 +667,15 @@ route({
   return {
     methods: await Promise.all((await qMethods.all(req.user.id)).map(async (m) => {
       const gate = await contacts.usable(m, req.orgId);
+      // Per organization (migration 046): a number verified in another of the
+      // owner's organizations still needs verifying HERE, and the screen says
+      // which of the two situations it is — to its owner only.
+      const v = await contacts.verificationState(m, req.orgId);
       return {
         id: m.id, kind: m.kind, address: contacts.displayAddress(m), label: m.label,
-        verifiedAt: m.verified_at, createdAt: m.created_at,
-        needsVerification: contacts.isMetered(m.kind) && !m.verified_at,
+        verifiedAt: v.verifiedAt, createdAt: m.created_at,
+        needsVerification: contacts.isMetered(m.kind) && v.verifiedAt === null,
+        verifiedElsewhere: contacts.isMetered(m.kind) && v.verifiedAt === null && v.elsewhere > 0,
         // Why this method will not be used, in the words the notification log
         // would use. A method that is quietly skipped is the failure mode.
         blockedReason: gate.ok ? null : gate.reason,
@@ -716,7 +738,7 @@ route({
     + 'aloud to somebody who has to type them back is worse in every way.',
   tags: ['On-Call'], auth: 'session',
   params: S.IdParam,
-  responses: { 200: S.VerifySentResponse, 400: S.ErrorResponse, 404: S.ErrorResponse, 500: S.ErrorResponse, 502: S.ErrorResponse },
+  responses: { 200: S.VerifySentResponse, 400: S.ErrorResponse, 402: S.ErrorResponse, 404: S.ErrorResponse, 429: S.ErrorResponse, 500: S.ErrorResponse, 502: S.ErrorResponse },
 }, async ({ req }) => {
   const m = await qMethod.get(req.params.id, req.user.id);
   if (!m) throw new ApiProblem(404, 'method not found');
@@ -724,7 +746,18 @@ route({
   if (!telephony.isConfigured(req.orgId)) {
     throw new ApiProblem(400, 'no SMS/voice provider is configured for this organization yet');
   }
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  // The organization whose provider sends the code is the one that vouches for
+  // the number, so it has to be one that may use the channel at all. Without
+  // this an organization on the free plan could point `webhook` at a server of
+  // its own, read the code there and "verify" anybody's number.
+  if (!plans.hasFeature(req.org ? req.org.plan : 'free', m.kind)) {
+    throw new ApiProblem(402, `${m.kind} is not included in this organization's plan`);
+  }
+  if (!verifySendLimiter.allow(`u${req.user.id}`)) {
+    throw new ApiProblem(429, 'a code was just sent — wait a minute before asking for another');
+  }
+  // From the CSPRNG: this code is the only proof that a number is somebody's.
+  const code = String(crypto.randomInt(100000, 1000000));
   const address = contacts.decodeAddress(m);
   if (!address) throw new ApiProblem(500, 'stored number is unreadable');
   try {
@@ -735,8 +768,10 @@ route({
   } catch (e) {
     throw new ApiProblem(502, String(e.message).slice(0, 200));
   }
-  await q.prepare(`UPDATE contact_methods SET verify_hash = ?, verify_expires_at = ?, verify_tries = 0
-    WHERE id = ?`).run(sha256(code), now() + VERIFY_TTL_MS, m.id);
+  // The code remembers WHICH organization's provider sent it: only that
+  // organization may turn it into a verification (see the confirm below).
+  await q.prepare(`UPDATE contact_methods SET verify_hash = ?, verify_expires_at = ?, verify_tries = 0,
+    verify_org_id = ? WHERE id = ?`).run(sha256(code), now() + VERIFY_TTL_MS, req.orgId, m.id);
   sec.audit(req.user.id, 'contact_method_verify_sent', m.kind, req.orgId);
   return { ok: true, expiresAt: now() + VERIFY_TTL_MS };
 });
@@ -751,18 +786,34 @@ route({
 }, async ({ req }) => {
   const m = await qMethod.get(req.params.id, req.user.id);
   if (!m) throw new ApiProblem(404, 'method not found');
-  if (m.verified_at) throw new ApiProblem(409, 'already verified');
+  if ((await contacts.verifiedAtIn(m, req.orgId)) !== null) {
+    throw new ApiProblem(409, 'already verified for this organization');
+  }
   if (!m.verify_hash || !m.verify_expires_at || m.verify_expires_at < now()) {
     throw new ApiProblem(400, 'no code was sent, or it has expired');
   }
-  if (m.verify_tries >= VERIFY_TRIES) throw new ApiProblem(429, 'too many attempts — send a new code');
-  const code = String((req.body || {}).code || '');
-  if (sha256(code) !== m.verify_hash) {
-    await q.prepare('UPDATE contact_methods SET verify_tries = verify_tries + 1 WHERE id = ?').run(m.id);
-    throw new ApiProblem(400, 'wrong code');
+  // A code sent through ANOTHER organization's provider proves the number to
+  // that organization, not to this one — confirming it here would be the very
+  // cross-organization verification migration 046 removed. Checked before a
+  // try is claimed: the person did nothing wrong, they switched organization.
+  if (m.verify_org_id !== req.orgId) {
+    throw new ApiProblem(400, 'this code was sent for another organization — send a new code from this one');
   }
-  await q.prepare(`UPDATE contact_methods SET verified_at = ?, verify_hash = NULL, verify_expires_at = NULL
-    WHERE id = ?`).run(now(), m.id);
+  // The try is CLAIMED before the code is looked at, in one statement. Read the
+  // counter, compare, then increment, and a hundred guesses sent at once all
+  // read "0 of 5": six digits fall to a few thousand parallel requests.
+  const claimed = await q.prepare(`UPDATE contact_methods SET verify_tries = verify_tries + 1
+    WHERE id = ? AND verify_tries < ?`).run(m.id, VERIFY_TRIES);
+  if (claimed.changes !== 1) throw new ApiProblem(429, 'too many attempts — send a new code');
+  const code = String((req.body || {}).code || '');
+  if (sha256(code) !== m.verify_hash) throw new ApiProblem(400, 'wrong code');
+  // The verification is THIS organization's. Another organization's row is
+  // neither written nor removed: each one vouches for its own alerts.
+  await q.withTx(async () => {
+    await contacts.markVerified(m.id, req.orgId, now());
+    await q.prepare(`UPDATE contact_methods SET verify_hash = NULL, verify_expires_at = NULL, verify_org_id = NULL
+      WHERE id = ?`).run(m.id);
+  });
   sec.audit(req.user.id, 'contact_method_verified', m.kind, req.orgId);
   return { ok: true };
 });
@@ -864,12 +915,15 @@ route({
     + 'A voice test would need a live alert to acknowledge; there is none, so the voice path is tested by the ack round trip instead.',
   tags: ['On-Call'], auth: 'session',
   params: S.IdParam,
-  responses: { 200: S.MethodTestResponse, 400: S.ErrorResponse, 404: S.ErrorResponse, 500: S.ErrorResponse, 502: S.ErrorResponse },
+  responses: { 200: S.MethodTestResponse, 400: S.ErrorResponse, 404: S.ErrorResponse, 429: S.ErrorResponse, 500: S.ErrorResponse, 502: S.ErrorResponse },
 }, async ({ req }) => {
   const m = await qMethod.get(req.params.id, req.user.id);
   if (!m) throw new ApiProblem(404, 'method not found');
   const gate = await contacts.usable(m, req.orgId);
   if (!gate.ok) throw new ApiProblem(400, gate.reason);
+  if (!testSendLimiter.allow(`u${req.user.id}`)) {
+    throw new ApiProblem(429, 'too many test notifications — wait a minute');
+  }
   const address = contacts.decodeAddress(m);
   if (!address) throw new ApiProblem(500, 'stored address is unreadable');
   const t0 = now();
@@ -1103,3 +1157,4 @@ route({
 });
 
 module.exports = router;
+module.exports._resetLimiters = () => { verifySendLimiter.buckets.clear(); testSendLimiter.buckets.clear(); };

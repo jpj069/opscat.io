@@ -7,7 +7,8 @@
 // tables and docs/ARCHITECTURE.md for why they are not synthetic_checks rows.
 const express = require('express');
 const q = require('../db/shim');
-const { now, isStr, clampInt, httpError } = require('../util');
+const { now, isStr, clampInt, httpError, RateLimiter } = require('../util');
+const ssrf = require('../lib/ssrf');
 const sec = require('../security');
 const plans = require('../plans');
 const reputation = require('../engine/reputation');
@@ -27,6 +28,21 @@ const MIN_INTERVAL_S = 3600;       // 1h
 
 // The effective floor: this feature's minimum, never below the org's plan floor.
 const floorFor = (plan) => Math.max(MIN_INTERVAL_S, plans.minIntervalFor(plan));
+
+// Everything that makes the engine look something up NOW — "run", the SPF
+// discovery, and a PATCH that resets the schedule — shares one allowance per
+// organization. The interval floor above is one hour because the lists throttle
+// a resolver that asks too often, and that throttle lands on every tenant: a
+// floor that three other routes walk around is not a floor.
+const lookupLimiter = new RateLimiter({ perMinute: 10, burst: 10 });
+const lookupAllowed = (orgId) => lookupLimiter.allow(`o${orgId}`);
+
+// A private or reserved address is on no blocklist, and its PTR is answered by
+// OUR resolver: `172.18.0.3` comes back as the name of a container in this
+// stack. Refused on write; the self-hoster's escape hatch applies as it does to
+// every other target a user can type.
+const privateTarget = (parsed, normalized) => parsed.kind === 'ip'
+  && ssrf.isPrivateAddress(normalized) && !ssrf.privateTargetsAllowed();
 
 const listAssets = q.prepare('SELECT * FROM reputation_assets WHERE org_id = ? ORDER BY id');
 const getAsset = q.prepare('SELECT * FROM reputation_assets WHERE id = ? AND org_id = ?');
@@ -142,6 +158,9 @@ router.post('/assets', sec.requireRole('lead'), async (req, res) => {
     return httpError(res, 400, 'target must be an IP address or a domain name (no scheme or path)');
   }
   const parsed = reputation.parseTarget(normalized);
+  if (privateTarget(parsed, normalized)) {
+    return httpError(res, 400, 'target is a private or reserved address — only public addresses are on a blocklist');
+  }
   // Compare canonical keys, not raw strings: MAIL.example.com. and
   // mail.example.com are one asset, and so are 2001:0db8::1 and 2001:db8::1.
   const key = reputation.targetKey(normalized);
@@ -176,8 +195,10 @@ router.patch('/assets/:id', sec.requireRole('lead'), async (req, res) => {
       Number.isFinite(b.intervalS)
         ? clampInt(b.intervalS, minIv, MAX_INTERVAL_S, Math.max(DEFAULT_INTERVAL_S, minIv)) : null,
       asset.id, req.orgId);
-  // A shortened interval should take effect now, not after the old one elapses.
-  reputation.resetSchedule(asset.id);
+  // A shortened interval should take effect now, not after the old one elapses —
+  // within the org's lookup allowance. Past it the change is still saved and
+  // simply waits for the schedule, which is what the floor promises the lists.
+  if (lookupAllowed(req.orgId)) reputation.resetSchedule(asset.id);
   sec.audit(req.user.id, 'reputation_asset_update', asset.target, req.orgId);
   res.json({ ok: true });
 });
@@ -207,6 +228,7 @@ router.get('/assets/:id/history', async (req, res) => {
 router.post('/assets/:id/run', sec.requireRole('lead'), async (req, res) => {
   const asset = await getAsset.get(req.params.id, req.orgId);
   if (!asset) return httpError(res, 404, 'asset not found');
+  if (!lookupAllowed(req.orgId)) return httpError(res, 429, 'too many lookups — try again in a minute');
   try {
     await reputation.runAsset(asset);
     // re-read: runAsset may have updated rdns and has written a new run
@@ -229,6 +251,7 @@ router.post('/assets/:id/run', sec.requireRole('lead'), async (req, res) => {
 router.post('/discover', sec.requireRole('lead'), async (req, res) => {
   const { domain } = req.body || {};
   if (!isStr(domain, 300)) return httpError(res, 400, 'domain required');
+  if (!lookupAllowed(req.orgId)) return httpError(res, 429, 'too many lookups — try again in a minute');
   let result;
   try {
     result = await reputation.discoverSpf(domain);
@@ -264,6 +287,10 @@ router.post('/assets/bulk', sec.requireRole('lead'), async (req, res) => {
   for (const raw of targets) {
     const normalized = isStr(raw, 300) ? reputation.normalizeTarget(raw) : null;
     if (!normalized) { skipped.push({ target: String(raw).slice(0, 80), reason: 'not an IP or domain' }); continue; }
+    if (privateTarget(reputation.parseTarget(normalized), normalized)) {
+      skipped.push({ target: normalized, reason: 'private or reserved address' });
+      continue;
+    }
     const key = reputation.targetKey(normalized);
     // Re-read inside the loop: two targets in the same batch can collapse onto
     // one canonical key, and the earlier one is already in the table by then.
@@ -289,3 +316,4 @@ router.get('/zones', async (req, res) => {
 });
 
 module.exports = router;
+module.exports._resetLookupLimiter = () => lookupLimiter.buckets.clear();

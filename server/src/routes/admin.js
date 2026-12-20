@@ -8,9 +8,11 @@ const logs = require('../db/log-store');   // log LINES may not be in the shim �
 const { getOrgSetting, setOrgSetting,
   getMembership, addMembership, removeMembership, listMemberships } = require('../db');
 const config = require('../config');
-const { now, sha256, hashPassword, isEmail, isStr, optStr, clampInt, httpError, encrypt, newId, isId } = require('../util');
+const edition = require('../edition');
+const { now, sha256, hashPassword, isEmail, isStr, optStr, clampInt, httpError, encrypt, newId, isId, RateLimiter } = require('../util');
 const sec = require('../security');
 const tokens = require('../lib/tokens');
+const bridgeMedia = require('../lib/livekit-rooms'); // LiveKit side of a removal
 const pipelineEngine = require('../engine/pipeline');
 const automationEngine = require('../engine/automations');
 const scoutEngine = require('../engine/scout');
@@ -19,6 +21,7 @@ const voice = require('../voice');
 const statusScale = require('../lib/status-scale');
 const branding = require('../lib/status-branding');
 const orgAvatar = require('../lib/org-avatar');
+const orgMail = require('../lib/org-mail');
 const { createRouteRegistrar, ApiProblem } = require('../lib/route-schema');
 const statusPages = require('../lib/status-pages');
 const statusDomains = require('../lib/status-domains');
@@ -59,13 +62,23 @@ router.get('/users', sec.requireRole('lead'), async (req, res) => {
   // token rather than from an empty pass_hash alone: an SSO account has no
   // password either and is not pending, and an expired link is not either — it
   // needs re-inviting, which is exactly what the admin has to be able to see.
-  res.json((await q.prepare(`SELECT u.id, u.email, u.name, m.role, u.color, u.active, u.last_seen_at,
+  const members = (await q.prepare(`SELECT u.id, u.email, u.name, m.role, u.color, u.active, u.last_seen_at,
       (u.pass_hash = '' AND u.auth_provider = 'password' AND EXISTS (
          SELECT 1 FROM login_tokens t WHERE t.user_id = u.id AND t.purpose = 'invite'
            AND t.used_at IS NULL AND t.expires_at > ?)) AS pending
     FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.id`)
     .all(now(), req.orgId)).map((u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, color: u.color,
-      active: !!u.active, lastSeenAt: u.last_seen_at, pending: !!u.pending })));
+      active: !!u.active, lastSeenAt: u.last_seen_at, pending: !!u.pending }));
+  // Invitations an existing account has not answered yet. They are NOT members,
+  // so this row carries what the admin typed and nothing the account holds: no
+  // name, no colour, no last-seen time. Listed so the invitation can be seen
+  // and taken back; without it a mistyped address could accept for a week.
+  const invited = await q.prepare(`SELECT u.id, u.email, t.role FROM login_tokens t
+    JOIN users u ON u.id = t.user_id
+    WHERE t.purpose = 'join' AND t.org_id = ? AND t.used_at IS NULL AND t.expires_at > ?
+    ORDER BY t.created_at`).all(req.orgId, now());
+  res.json(members.concat(invited.map((u) => ({ id: u.id, email: u.email, name: u.email.split('@')[0],
+    role: u.role, color: '', active: true, lastSeenAt: null, pending: true, invitation: true }))));
 });
 
 // Add a member: an existing OpsCat account is attached to this org (multi-org);
@@ -83,6 +96,24 @@ router.post('/users', sec.requireRole('admin'), async (req, res) => {
   if (existing) {
     if (await getMembership(existing.id, req.orgId)) return httpError(res, 409, 'user already in this organization');
     if (!(await withinPlan(req, res, 'users'))) return undefined;
+    // The account belongs to somebody, and that somebody decides whether it
+    // joins: where mail works the membership is created by THEM, from the link
+    // (routes/auth.js § magic-login, purpose 'join'). Nothing about the account
+    // comes back in this answer — not even its id.
+    if (invites.mailConfigured()) {
+      try {
+        await invites.sendJoinLink({ id: existing.id, email: email.toLowerCase() },
+          { orgId: req.orgId, role, orgName: req.org.name, invitedBy: req.user.name });
+        sec.audit(req.user.id, 'member_invited', `${email} (${role})`, req.orgId);
+        return res.json({ invited: true, email: email.toLowerCase() });
+      } catch (e) {
+        console.error('join invitation mail failed:', e.message);
+        // On the hosted cloud a failed mail is a failed invitation — attaching
+        // instead would be the very thing this replaces. A self-hosted instance
+        // is one operator's own accounts, and must not be left unable to add one.
+        if (edition.isCloud()) return httpError(res, 502, 'the invitation could not be sent — try again in a moment');
+      }
+    }
     await addMembership(existing.id, req.orgId, role);
     sec.audit(req.user.id, 'member_add', `${email} (${role})`, req.orgId);
     return res.json({ id: existing.id, added: true });
@@ -93,7 +124,14 @@ router.post('/users', sec.requireRole('admin'), async (req, res) => {
   // `manual` is the deliberate escape hatch — a colleague whose mailbox is not
   // reachable yet, a shared NOC account, an air-gapped instance. It is a choice
   // the admin has to make on purpose; it is never the default where mail works.
-  const byLink = invites.mailConfigured() && manual !== true;
+  //
+  // On the hosted cloud it is not offered at all. There `manual: true` let any
+  // tenant create the account for ANY address with a password only the tenant
+  // knew — and accounts are global: the day another organization invited that
+  // address it was attached as it stood, and the first tenant signed in to the
+  // second one's data. Where mail works, the link is the only thing that proves
+  // the address belongs to whoever ends up holding the account.
+  const byLink = invites.mailConfigured() && (manual !== true || edition.isCloud());
   // A link-invited account starts with NO password: '' is a real state now, and
   // the login route refuses it for every password (see auth.js).
   const password = byLink ? null : crypto.randomBytes(12).toString('base64url');
@@ -127,9 +165,18 @@ router.post('/users', sec.requireRole('admin'), async (req, res) => {
 router.patch('/users/:id', sec.requireRole('admin'), async (req, res) => {
   // target must be a member of the acting org
   const mem = await getMembership(req.params.id, req.orgId);
+  const b = req.body || {};
+  // Not a member, but invited: the one thing this organization may do with the
+  // row is take its own invitation back. Everything else stays a 404, because
+  // an account that has not accepted is not this organization's to touch.
+  if (!mem && b.revokeInvitation === true && isId(req.params.id)) {
+    const n = await invites.revokeJoin(req.params.id, req.orgId);
+    if (!n) return httpError(res, 404, 'user not found');
+    sec.audit(req.user.id, 'member_invite_revoked', req.params.id, req.orgId);
+    return res.json({ ok: true, revoked: true });
+  }
   const u = mem && await q.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
   if (!u) return httpError(res, 404, 'user not found');
-  const b = req.body || {};
   if (b.role && !ROLES.includes(b.role)) return httpError(res, 400, 'bad role');
 
   // remove the user FROM THIS ORG (delete the membership); the account lives on
@@ -142,7 +189,34 @@ router.patch('/users/:id', sec.requireRole('admin'), async (req, res) => {
     if (u.org_id === req.orgId) await q.prepare('UPDATE users SET org_id = ? WHERE id = ?').run(others[0].org_id, u.id);
     await q.prepare('DELETE FROM sessions WHERE user_id = ? AND active_org_id = ?').run(u.id, req.orgId);
     sec.audit(req.user.id, 'member_remove', u.email, req.orgId);
+    // Their sessions here are gone, but a Bridge connection is LiveKit's, not
+    // ours: disconnect them from every open room of THIS org (fire-and-forget).
+    bridgeMedia.removeFromOrgRooms(u.id, req.orgId);
     return res.json({ ok: true, removed: true });
+  }
+
+  /* `name`, `active` and the password are fields of the ACCOUNT, and an account
+   * is global: one row per e-mail address, however many organizations it
+   * belongs to. The guard above only proves the target is a member HERE — and
+   * POST /users attaches any existing address to the caller's org without
+   * asking its owner. Together that let the admin of any organization, a
+   * self-service signup included, add the platform operator by e-mail and then
+   * deactivate the account everywhere, rename it, or wipe its password and
+   * every session. Measured against this route before the guard: 200, 200, 200.
+   *
+   * So an organization may change account-level fields only for an account
+   * that is ITS OWN: home org here, no membership anywhere else, and not a
+   * platform operator. Everyone else is a guest — their role here and their
+   * membership here are this org's business, and that is all. A super-admin
+   * acting in the org keeps the full set (that is the platform console's path).
+   */
+  const touchesAccount = isStr(b.name, 100) || typeof b.active === 'boolean' || b.resetPassword === true;
+  if (touchesAccount && !req.user.is_super_admin) {
+    const elsewhere = (await listMemberships(u.id)).some((m) => m.org_id !== req.orgId);
+    if (u.org_id !== req.orgId || elsewhere || u.is_super_admin) {
+      return httpError(res, 403,
+        'this account also belongs to another organization — you can change its role here or remove it from this organization');
+    }
   }
 
   if (u.id === req.user.id && b.active === false) return httpError(res, 400, 'cannot deactivate yourself');
@@ -154,7 +228,10 @@ router.patch('/users/:id', sec.requireRole('admin'), async (req, res) => {
   await q.prepare('UPDATE users SET name = COALESCE(?, name), active = COALESCE(?, active) WHERE id = ?')
     .run(isStr(b.name, 100) ? b.name : null,
       typeof b.active === 'boolean' ? (b.active ? 1 : 0) : null, u.id);
-  if (b.active === false) await q.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+  if (b.active === false) {
+    await q.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+    bridgeMedia.removeEverywhere(u.id); // the account is off everywhere, so is its media
+  }
   // Same split as the invitation: a reset link when mail works, a one-time
   // password only when it does not. Sessions die either way — that is the point
   // of a reset — so a mail failure must still leave a usable credential behind.
@@ -267,7 +344,8 @@ const PUBLIC_SETTINGS = ['org_name', 'backend_label', 'status_published', 'reten
 const ADMIN_SETTINGS = [...PUBLIC_SETTINGS, 'onboarding_role', 'onboarding_goal', 'onboarding_source',
   'alert_email_from', 'auth_email_from', 'msteams_webhook_url', 'telegram_bot_token', 'pushover_token', 'classifiers',
   'status_reports_enabled', 'status_reports_public', 'status_reports_threshold',
-  'status_subscribers_enabled', 'sensor_ssh_key', 'sensor_ssh_cidrs', 'synthetic_user_agent'];
+  'status_subscribers_enabled', 'sensor_ssh_key', 'sensor_ssh_cidrs', 'synthetic_user_agent',
+  'bridge_transcription'];
 
 // ---- the organisation's avatar --------------------------------------------
 // Identity, not branding, so there is no plan gate: the same reasoning that
@@ -351,6 +429,20 @@ router.patch('/settings', sec.requireRole('admin'), async (req, res) => {
   for (const [k, v] of Object.entries(b)) {
     if (!ADMIN_SETTINGS.includes(k)) return httpError(res, 400, `unknown setting ${k}`);
     if (typeof v !== 'string' || v.length > 10000) return httpError(res, 400, `bad value for ${k}`);
+  }
+  // A sender line reaches a mail header. In the cloud edition only its display
+  // name is used at all (lib/org-mail.js); everywhere it must be one line.
+  for (const k of ['alert_email_from', 'auth_email_from']) {
+    if (b[k] === undefined) continue;
+    const bad = orgMail.fromError(b[k]);
+    if (bad) return httpError(res, 400, `${k}: ${bad}`);
+  }
+  // The switch the schema and routes/bridge.js have always described, and that
+  // no request could set: speech in a Bridge room goes to a speech-to-text
+  // provider unless the organization says otherwise, and "otherwise" was
+  // unreachable. Applies to rooms opened from now on.
+  if (b.bridge_transcription !== undefined && !['', '0', '1'].includes(b.bridge_transcription)) {
+    return httpError(res, 400, 'bridge_transcription must be "0" or "1"');
   }
   if (b.classifiers) {
     try {
@@ -714,9 +806,19 @@ router.post('/status-pages/:id/domain', canEditPages, async (req, res) => {
   if (!plans.hasFeature(req.org.plan, 'status_domain')) {
     return httpError(res, 403, 'a custom domain requires the Pro plan');
   }
-  const r = await statusDomains.setDomain(page, req.body?.domain);
-  if (!r.ok) return httpError(res, 400, r.error);
+  const r = await statusDomains.setDomain(page, req.body?.domain, req.app.get('dnsResolver') || null);
+  if (!r.ok) {
+    return r.contested ? res.status(409).json({ error: r.error, record: r.record }) : httpError(res, 400, r.error);
+  }
   sec.audit(req.user.id, 'status_domain_set', `${page.name} -> ${r.domain}`, req.orgId);
+  if (r.released) {
+    // Both sides get a line: the page that proved the name, and the page whose
+    // unproven claim just ended — in ITS organization's trail, without saying
+    // who the other party is.
+    sec.audit(req.user.id, 'status_domain_verified', `${page.name} -> ${r.domain} (took over an unproven claim)`, req.orgId);
+    sec.audit(null, 'status_domain_released',
+      `${r.released.name}: ${r.domain} was proven by its owner on another page`, r.released.orgId);
+  }
   res.json(await pageDTO(req, await statusPages.pageById(page.id, req.orgId)));
 });
 
@@ -792,6 +894,7 @@ router.put('/pipeline/classifiers', sec.requireRole('admin'), async (req, res) =
     return httpError(res, 400, 'expected {classifiers:[...]} with at most 100 rules');
   }
   const cleaned = [];
+  const was = pipelineEngine.listClassifiers(req.orgId).custom;
   for (const c of arr) {
     if (!isStr(c?.pattern, 300)) return httpError(res, 400, 'each rule needs a pattern (max 300 chars)');
     const flags = c.flags == null || c.flags === '' ? 'i' : String(c.flags);
@@ -808,8 +911,17 @@ router.put('/pipeline/classifiers', sec.requireRole('admin'), async (req, res) =
     // engine. Only the literal `false` drafts a rule: an older stored rule has no
     // `enabled` key at all, and must keep classifying.
     const draft = c.enabled === false;
+    // `quarantined` is set by the engine when it switched the rule off for
+    // running too long (engine/pipeline.js § the budget). It survives a save
+    // only while the rule is still a draft with the pattern it was set for, so
+    // the note cannot outlive the thing it describes; a client cannot invent
+    // one that means anything, because nothing reads it but the screen.
+    const quarantined = draft && isStr(c.quarantined, 40) && !Number.isNaN(Date.parse(c.quarantined))
+      && was.some((w) => w.quarantined === c.quarantined && w.pattern === c.pattern)
+      ? c.quarantined : null;
     cleaned.push({ pattern: c.pattern, flags, name: c.name, severity,
-      ...(targetGroup ? { targetGroup } : {}), ...(draft ? { enabled: false } : {}) });
+      ...(targetGroup ? { targetGroup } : {}), ...(draft ? { enabled: false } : {}),
+      ...(quarantined ? { quarantined } : {}) });
   }
   await setOrgSetting(req.orgId, 'classifiers', JSON.stringify(cleaned));
   pipelineEngine.loadClassifiers(req.orgId);
@@ -818,11 +930,11 @@ router.put('/pipeline/classifiers', sec.requireRole('admin'), async (req, res) =
 });
 
 // Dry-run a sample line through this org's classifier chain (nothing is stored).
-router.post('/pipeline/test', (req, res) => {
+router.post('/pipeline/test', async (req, res) => {
   const line = req.body?.line;
   if (!isStr(line, 8192)) return httpError(res, 400, 'expected {line} (max 8192 chars)');
   const sev = clampInt(req.body?.sev, 0, 7, 6);
-  const match = pipelineEngine.classify(line, sev, req.orgId);
+  const match = await pipelineEngine.classifyGuarded(line, sev, req.orgId);
   res.json({
     match: match ? { name: match.name, severity: match.severity, target: match.target,
       source: match.source, pattern: match.pattern } : null,
@@ -1036,9 +1148,20 @@ router.get('/automations/runs', async (req, res) => {
     WHERE org_id = ? AND action = 'automation_run' ORDER BY ts DESC LIMIT ?`).all(req.orgId, limit));
 });
 
+/** Every `assign_case` action must name a member of THIS organization. */
+async function assigneesAreMembers(actions, orgId) {
+  for (const a of actions) {
+    if (a.type === 'assign_case' && !(await getMembership(a.userId, orgId))) return false;
+  }
+  return true;
+}
+
 router.post('/automations', sec.requireRole('lead'), async (req, res) => {
   const v = validateAutomation(req.body || {}, res);
   if (!v) return undefined;
+  if (!(await assigneesAreMembers(v.actions, req.orgId))) {
+    return httpError(res, 400, 'assign_case needs a member of this organization');
+  }
   const id = await q.prepare(`INSERT INTO automations (org_id, name, enabled, trigger_json, actions_json,
     cooldown_m, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
     .insert(req.orgId, v.name, v.enabled ? 1 : 0, JSON.stringify(v.trigger), JSON.stringify(v.actions),
@@ -1058,6 +1181,9 @@ router.patch('/automations/:id', sec.requireRole('lead'), async (req, res) => {
   } else {
     const v = validateAutomation(b, res);
     if (!v) return undefined;
+    if (!(await assigneesAreMembers(v.actions, req.orgId))) {
+      return httpError(res, 400, 'assign_case needs a member of this organization');
+    }
     await q.prepare(`UPDATE automations SET name = ?, enabled = ?, trigger_json = ?, actions_json = ?,
       cooldown_m = ? WHERE id = ?`)
       .run(v.name, v.enabled ? 1 : 0, JSON.stringify(v.trigger), JSON.stringify(v.actions), v.cooldownM, a.id);
@@ -1109,7 +1235,18 @@ router.put('/ai', sec.requireRole('admin'), async (req, res) => {
 
 // Fire a one-line prompt at the effective endpoint (org override or platform
 // default) so admins can verify their config. Nothing is stored.
+// Both test buttons spend a real request on the EFFECTIVE key, which for an
+// organization without its own is the platform's — so a script pressing one in
+// a loop was a free completion endpoint on our bill.
+const providerTestLimiter = new RateLimiter({ perMinute: 6, burst: 3 });
+const providerTestAllowed = (req, res) => {
+  if (providerTestLimiter.allow(`o${req.orgId}`)) return true;
+  httpError(res, 429, 'too many tests — try again in a minute');
+  return false;
+};
+
 router.post('/ai/test', sec.requireRole('admin'), async (req, res) => {
+  if (!providerTestAllowed(req, res)) return;
   const t0 = Date.now();
   try {
     const reply = await llm.chat(req.orgId,
@@ -1201,6 +1338,7 @@ router.put('/voice', sec.requireRole('admin'), async (req, res) => {
 // endpoint so admins can verify base URL + key + model. A tone transcribes to
 // (near-)empty text — the call succeeding is the verification.
 router.post('/voice/test', sec.requireRole('admin'), async (req, res) => {
+  if (!providerTestAllowed(req, res)) return;
   const t0 = Date.now();
   try {
     const text = await voice.transcribe(req.orgId, voice.testWav(), 'audio/wav', { timeoutMs: 20000 });

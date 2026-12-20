@@ -5,11 +5,13 @@
 // Each unique feed URL is fetched ONCE per tick and fanned out to every org
 // subscribed to it, so polling load is independent of the org count.
 const q = require('../db/shim');
+const { orgUsableSql } = require('../lib/org-state');
 const { now } = require('../util');
 const pipeline = require('./pipeline');
 const feeds = require('./vendor-feeds');
 
-const getEnabled = q.prepare('SELECT * FROM vendors WHERE enabled = 1');
+const getEnabled = q.prepare(`SELECT v.* FROM vendors v JOIN organizations o ON o.id = v.org_id
+  WHERE v.enabled = 1 AND ${orgUsableSql('o')} ORDER BY v.id`);
 const setError = q.prepare('UPDATE vendors SET last_error = ?, last_checked_at = ? WHERE id = ?');
 const setStatus = q.prepare('UPDATE vendors SET status = ?, last_error = NULL, last_checked_at = ? WHERE id = ?');
 const upsertComp = q.prepare(`INSERT INTO vendor_components (vendor_id, name, status, updated_at)
@@ -116,7 +118,23 @@ async function applyResult(vendor, parsed) {
 // ---- scheduler ---------------------------------------------------------------
 
 const lastRun = new Map(); // vendorId -> ts
-const feedCache = new Map(); // feedUrl -> {etag, lastModified, parsed, fetchedAt}
+/* Keyed by feed TYPE and URL, not by URL — and the same key groups the vendors
+ * of one fetch. It was the URL alone, with the type taken from whichever vendor
+ * happened to be first in the group, and a custom vendor may name any type for
+ * any URL. So a tenant who added AWS's feed URL as type `gcp` got Google's
+ * parser run over Amazon's document ("operational, no incidents"), and that
+ * parse was stored under the URL and applied to EVERY organisation subscribed
+ * to it, and to the public grid: real incidents resolved and hidden, or false
+ * ones raised, in other tenants' accounts. Picking a type that throws froze the
+ * vendor for everybody instead.
+ *
+ * With the type in the key a vendor shares a fetch only with vendors that read
+ * the document the same way, so the most a tenant can now do to a shared feed is
+ * cause the fetch it is entitled to cause. The key is also why `getEnabled` is
+ * ordered: nothing may depend on which row comes first, and with an order
+ * nothing can. */
+const feedCache = new Map(); // feedKey -> {etag, lastModified, parsed, fetchedAt}
+const feedKey = (v) => `${v.feed_type} ${v.feed_url}`;
 let running = false; // guards tick against ANOTHER TICK — and nothing else
 
 // What `running` was actually protecting is applyResult's mark-and-sweep, and it
@@ -130,6 +148,7 @@ let running = false; // guards tick against ANOTHER TICK — and nothing else
 // the state mirrored onto the status-page component — comes back EMPTY, with no
 // error raised anywhere. Serialising per vendor is the assumption the timestamp
 // sweep is built on; this is that assumption made to hold for both doors.
+const FETCH_CONCURRENCY = 12;
 const vendorPass = new Map(); // vendorId -> promise of the pass holding that vendor
 
 function runExclusive(vendors, fn) {
@@ -144,8 +163,11 @@ function runExclusive(vendors, fn) {
   return pass;
 }
 
+// `vendors` all share one feedKey — that is what makes `vendors[0].feed_type` the
+// type of every one of them.
 async function pollUrl(feedUrl, vendors) {
-  const cache = feedCache.get(feedUrl) || {};
+  const key = feedKey(vendors[0]);
+  const cache = feedCache.get(key) || {};
   let parsed;
   try {
     const res = await feeds.fetchFeed(vendors[0].feed_type, feedUrl, cache);
@@ -153,7 +175,7 @@ async function pollUrl(feedUrl, vendors) {
       parsed = cache.parsed;
     } else {
       parsed = res.parsed;
-      feedCache.set(feedUrl, { etag: res.etag, lastModified: res.lastModified, parsed, fetchedAt: now() });
+      feedCache.set(key, { etag: res.etag, lastModified: res.lastModified, parsed, fetchedAt: now() });
     }
   } catch (e) {
     const msg = String(e.message || e).slice(0, 200);
@@ -186,15 +208,24 @@ async function tick() {
   running = true;
   try {
     const t = now();
-    const byUrl = new Map(); // fetch each unique feed URL once per tick
+    const groups = new Map(); // each unique (type, URL) is fetched once per tick
     for (const v of await getEnabled.all()) {
       if (t - (lastRun.get(v.id) || 0) < v.interval_s * 1000) continue;
       lastRun.set(v.id, t);
-      if (!byUrl.has(v.feed_url)) byUrl.set(v.feed_url, []);
-      byUrl.get(v.feed_url).push(v);
+      const key = feedKey(v);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(v);
     }
-    await Promise.all([...byUrl.entries()].map(
-      ([url, vendors]) => runExclusive(vendors, () => pollUrl(url, vendors))));
+    // A bounded number at a time. Every fetch may hold up to its body cap in
+    // memory, and "all of them at once" is a number the tenants choose.
+    const queue = [...groups.values()];
+    const worker = async () => {
+      for (let vendors = queue.shift(); vendors; vendors = queue.shift()) {
+        // eslint-disable-next-line no-await-in-loop
+        await runExclusive(vendors, () => pollUrl(vendors[0].feed_url, vendors)).catch(() => {});
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, queue.length) }, worker));
   } catch (e) {
     console.error('vendor tick error', e.message);
   } finally { running = false; }
@@ -209,7 +240,7 @@ async function pollNow(vendorId, orgId) {
   // Same lock as the tick, and the cache is dropped INSIDE it: dropping it while
   // another pass is mid-fetch would neither help this call nor stay dropped.
   await runExclusive([v], () => {
-    feedCache.delete(v.feed_url); // force a fresh fetch
+    feedCache.delete(feedKey(v)); // force a fresh fetch
     return pollUrl(v.feed_url, [v]);
   });
   return await q.prepare('SELECT * FROM vendors WHERE id = ?').get(v.id);

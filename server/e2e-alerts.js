@@ -347,6 +347,20 @@ async function main() {
   chk('...and a GET does NOT acknowledge — mail scanners fetch every link',
     (await alertRow(A.id)).status === 'active', (await alertRow(A.id)).status);
 
+  // The link went to the person who was on call THEN. Taken out of the
+  // organization since, they are a stranger holding a link that silences its
+  // alerts for as long as the token lives.
+  const annaMember = await q.prepare('SELECT role, created_at FROM memberships WHERE user_id = ? AND org_id = ?')
+    .get(anna.id, DEFAULT_ORG_ID);
+  await q.prepare('DELETE FROM memberships WHERE user_id = ? AND org_id = ?').run(anna.id, DEFAULT_ORG_ID);
+  const goneAck = await fetch(`${BASE}/a/${token}`, { method: 'POST' });
+  chk('a link whose holder has left the organization acknowledges nothing',
+    goneAck.status === 404 && (await alertRow(A.id)).status === 'active',
+    `status ${goneAck.status}, alert ${(await alertRow(A.id)).status}`);
+  chk('…and its page no longer offers the button', (await fetch(`${BASE}/a/${token}`)).status === 404);
+  await q.prepare('INSERT INTO memberships (user_id, org_id, role, created_at) VALUES (?, ?, ?, ?)')
+    .run(anna.id, DEFAULT_ORG_ID, annaMember.role, annaMember.created_at);
+
   const postAck = await fetch(`${BASE}/a/${token}`, { method: 'POST' });
   chk('POST /a/:token acknowledges', postAck.status === 200);
   const acked = await alertRow(A.id);

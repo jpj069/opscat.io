@@ -20,8 +20,9 @@ const crypto = require('crypto');
 const q = require('../db/shim');
 const { getSetting } = require('../db');
 const config = require('../config');
-const { now, sha256 } = require('../util');
+const { now, sha256, escapeHtml } = require('../util');
 const mailer = require('../mailer');
+const { headerSafe } = require('./alert-mail');
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -41,7 +42,17 @@ const mailConfigured = () => mailer.mailConfigured();
  * the caller can fall back to a one-time password rather than leaving someone
  * with an account they cannot reach.
  *
- * kind: 'invite' — a new colleague; 'reset' — an admin cleared their password.
+ * kind: 'invite'   — a new colleague;
+ *       'reset'    — an admin cleared their password;
+ *       'approved' — a self-service signup a platform operator just approved;
+ *       'signup'   — a self-service signup on an instance without the approval
+ *                    gate: the link is what proves the address is theirs.
+ *
+ * `orgName` and `invitedBy` are TENANT-CHOSEN free text, and this mail goes to an
+ * address the same tenant chose. Unescaped — as they were — an organization
+ * called `<a href="https://evil.example">Reset your password</a>` made this a
+ * phishing mail with our sender address on it, sent to anyone the tenant cared
+ * to "invite". Both are escaped in the body and made header-safe in the subject.
  */
 async function sendInviteLink(user, { kind = 'invite', orgName = '', invitedBy = '' } = {}) {
   const token = crypto.randomBytes(32).toString('base64url');
@@ -55,21 +66,97 @@ async function sendInviteLink(user, { kind = 'invite', orgName = '', invitedBy =
   // otherwise our own instance mails "invited to OpsCat on OpsCat".
   const where = orgName && orgName !== 'OpsCat' ? `${orgName} on OpsCat` : 'OpsCat';
   const by = invitedBy ? ` by ${invitedBy}` : '';
-  const invite = kind === 'invite';
+  const copy = {
+    invite: {
+      subject: `You have been invited to ${where}`,
+      intro: `You have been invited to ${where}${by}. Click to activate your account:`,
+      cta: 'Activate your account',
+    },
+    reset: {
+      subject: 'Set a new OpsCat password',
+      intro: `Your OpsCat password was reset${by}. Click to set a new one:`,
+      cta: 'Set a new password',
+    },
+    approved: {
+      subject: 'Your OpsCat account is approved',
+      intro: 'Your OpsCat account has been approved. Click to activate it:',
+      cta: 'Activate your account',
+    },
+    signup: {
+      subject: 'Activate your OpsCat account',
+      intro: 'Welcome to OpsCat. Click to activate your account:',
+      cta: 'Activate your account',
+    },
+  }[kind] || null;
+  if (!copy) throw new Error(`unknown invite kind: ${kind}`);
+  const note = 'This link works once and expires in 7 days. If you did not expect it, ignore this mail.';
 
   await mailer.sendMail({
     from,
     to: [user.email],
-    subject: invite ? `You have been invited to ${where}` : 'Set a new OpsCat password',
-    html: mailer.linkMail({
-      intro: invite
-        ? `You have been invited to ${where}${by}. Click to activate your account:`
-        : `Your OpsCat password was reset${by}. Click to set a new one:`,
-      cta: invite ? 'Activate your account' : 'Set a new password',
-      url,
-      note: 'This link works once and expires in 7 days. If you did not expect it, ignore this mail.',
-    }),
+    subject: headerSafe(copy.subject, 200),
+    html: mailer.linkMail({ intro: escapeHtml(copy.intro), cta: copy.cta, url, note }),
+    text: `${copy.intro}\n${url}\n\n${note}\n`,
   });
+}
+
+/* ---- joining an organization with an account that already exists ----------
+ *
+ * `users` is one row per address across every organization, so "add a member"
+ * for a known address used to attach that account on the spot: its owner was not
+ * asked, was shown in the inviting organization's user list with name and
+ * last-seen time, could be put into its on-call rotation and paged — and found a
+ * stranger's organization in their switcher. The membership is now created by
+ * the person it is about, from a link only their mailbox receives.
+ *
+ * A separate purpose from 'invite' on purpose: that one activates an account
+ * nobody has used yet; this one changes what an existing, working account can
+ * reach. The cleanup rules differ too — a re-invite supersedes the earlier link
+ * for the SAME organization and leaves every other organization's alone.
+ */
+const delJoin = q.prepare(`DELETE FROM login_tokens
+  WHERE user_id = ? AND purpose = 'join' AND org_id = ? AND used_at IS NULL`);
+const insJoin = q.prepare(`INSERT INTO login_tokens
+  (token_hash, user_id, created_at, expires_at, purpose, org_id, role) VALUES (?, ?, ?, ?, 'join', ?, ?)`);
+
+/**
+ * Mail `user` a link that, once opened, makes them a member of `orgId` as `role`.
+ * Throws when the send fails, and leaves no token behind in that case: a link
+ * nobody received must not stay redeemable for a week.
+ * @param {{id: string, email: string}} user
+ * @param {{orgId: string, role: string, orgName?: string, invitedBy?: string}} opts
+ */
+async function sendJoinLink(user, { orgId, role, orgName = '', invitedBy = '' }) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const hash = sha256(token);
+  const t = now();
+  await delJoin.run(user.id, orgId);
+  await insJoin.run(hash, user.id, t, t + INVITE_TTL_MS, orgId, role);
+
+  const url = `${config.baseUrl}/app/login?token=${token}`;
+  const from = getSetting('auth_email_from', getSetting('alert_email_from', 'OpsCat <alerts@opscat.io>'));
+  const where = orgName && orgName !== 'OpsCat' ? `${orgName} on OpsCat` : 'OpsCat';
+  const by = invitedBy ? ` by ${invitedBy}` : '';
+  const intro = `You have been invited${by} to join ${where} as ${role}. Click to accept:`;
+  const note = 'This link works once and expires in 7 days. Nothing changes unless you open it — '
+    + 'if you did not expect this invitation, ignore this mail.';
+  try {
+    await mailer.sendMail({
+      from,
+      to: [user.email],
+      subject: headerSafe(`You have been invited to join ${where}`, 200),
+      html: mailer.linkMail({ intro: escapeHtml(intro), cta: 'Join organization', url, note }),
+      text: `${intro}\n${url}\n\n${note}\n`,
+    });
+  } catch (e) {
+    await q.prepare('DELETE FROM login_tokens WHERE token_hash = ?').run(hash);
+    throw e;
+  }
+}
+
+/** Take an unanswered join invitation back. Resolves to the number withdrawn. */
+async function revokeJoin(userId, orgId) {
+  return (await delJoin.run(userId, orgId)).changes;
 }
 
 /** Clear a user's password entirely — the account becomes link-only until they set one. */
@@ -77,4 +164,4 @@ function clearPassword(userId) {
   return clearPass.run(userId);
 }
 
-module.exports = { sendInviteLink, clearPassword, mailConfigured, INVITE_TTL_MS };
+module.exports = { sendInviteLink, sendJoinLink, revokeJoin, clearPassword, mailConfigured, INVITE_TTL_MS };

@@ -34,6 +34,7 @@ const { getOrgSetting, setOrgSetting } = require('../db');
 const config = require('../config');
 const { encrypt, decrypt } = require('../util');
 const { safeFetch } = require('./ssrf');
+const providerError = require('./provider-error');
 
 const PROVIDERS = ['twilio', 'vonage', 'webhook'];
 const TIMEOUT_MS = 15000;
@@ -101,9 +102,14 @@ function isConfigured(orgId) {
 // ---- implementations -------------------------------------------------------
 // Each returns { providerRef, costMicros } or throws. The throw message reaches
 // the notification log verbatim, so it has to be readable by the person asking
-// "why did my phone not ring".
+// "why did my phone not ring" — which is the status and the provider's error
+// CODE (Twilio's 21211, Vonage's status), never its prose: Twilio's message
+// quotes the number it refused, and the notification log is read by people who
+// were not shown that number anywhere else (lib/provider-error.js).
 
 const form = (obj) => new URLSearchParams(obj).toString();
+// "model or endpoint" is the AI wording; a telephony 404 is the account or number.
+const NOT_FOUND = { 404: 'account or resource not found' };
 
 async function twilioSms(c, to, text) {
   const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(c.account)}/Messages.json`;
@@ -117,7 +123,7 @@ async function twilioSms(c, to, text) {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(`twilio ${resp.status}: ${String(body.message || '').slice(0, 200)}`);
+  if (!resp.ok) throw new Error(providerError.describe('twilio', resp.status, body, { phrases: NOT_FOUND }));
   // Twilio prices a message asynchronously — `price` is null on create. The
   // org's configured per-message figure is what makes the spend answerable now.
   return { providerRef: body.sid || null, costMicros: priceToMicros(body.price) ?? c.priceSms };
@@ -137,7 +143,7 @@ async function twilioCall(c, to, answerUrl) {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(`twilio ${resp.status}: ${String(body.message || '').slice(0, 200)}`);
+  if (!resp.ok) throw new Error(providerError.describe('twilio', resp.status, body, { phrases: NOT_FOUND }));
   return { providerRef: body.sid || null, costMicros: c.priceVoice };
 }
 
@@ -152,7 +158,10 @@ async function vonageSms(c, to, text) {
   const m = body.messages && body.messages[0];
   // Vonage answers 200 with a per-message status — a 200 here is NOT success.
   if (!resp.ok || !m || m.status !== '0') {
-    throw new Error(`vonage ${(m && m.status) || resp.status}: ${String((m && m['error-text']) || '').slice(0, 200)}`);
+    // The per-message status IS Vonage's error code (2 missing parameter, 4
+    // invalid credentials, 9 partner quota …); `error-text` is its prose.
+    if (resp.ok && m) throw new Error(`vonage rejected the message (status ${providerError.safeCode(m.status) || 'unknown'})`);
+    throw new Error(providerError.describe('vonage', resp.status, body, { phrases: NOT_FOUND }));
   }
   return { providerRef: m['message-id'] || null, costMicros: priceToMicros(m['message-price']) ?? c.priceSms };
 }
@@ -173,7 +182,7 @@ async function vonageCall(c, to, answerUrl) {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(`vonage ${resp.status}: ${String(body.title || body.error_title || '').slice(0, 200)}`);
+  if (!resp.ok) throw new Error(providerError.describe('vonage', resp.status, body, { phrases: NOT_FOUND }));
   return { providerRef: body.uuid || null, costMicros: c.priceVoice };
 }
 

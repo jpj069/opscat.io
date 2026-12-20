@@ -44,7 +44,7 @@ const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 
-const { chk, report, onExit, die } = require('./e2e-lib').harness();
+const { chk, untilAsync, report, onExit, die } = require('./e2e-lib').harness();
 
 // Environment BEFORE any src/ require — db.js and config.js are singletons.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'opscat-brand-'));
@@ -502,6 +502,92 @@ async function main() {
   chk('re-upgrading restores the domain without re-typing it',
     (await raw('/api/public/tls-check?domain=status.acme.example')).status === 200);
   chk('…and the whitelabel choice', !(await raw('/status')).text.includes('Powered by OpsCat'));
+
+  // ── a tenant's domain serves ITS status page and nothing else ─────────────
+  // The sub-router used to fall through to the rest of the application, so the
+  // console and its login form answered on a hostname whose DNS the tenant
+  // controls — and every other organization's /status/<slug> did too.
+  const mainSlug = (await q.prepare('SELECT slug FROM status_pages WHERE id = ?').get(MAIN)).slug;
+  chk('on a custom domain the page itself still answers', (await onHost('status.acme.example', '/')).status === 200);
+  for (const p of ['/app/', '/app/login', '/api/health', '/api/auth/me', '/status', `/status/${mainSlug}`, '/openapi.json']) {
+    // eslint-disable-next-line no-await-in-loop
+    const r = await onHost('status.acme.example', p);
+    chk(`…and ${p} is a 404 there, not the application`, r.status === 404, `${r.status}`);
+  }
+  chk('…while the same paths are untouched on our own host',
+    (await raw('/api/health')).status === 200 && (await raw('/status')).status === 200);
+
+  // ── a suspended organization has no public presence ───────────────────────
+  // Its people were locked out and its page, its subscribe form and its
+  // certificate kept being served. The slug stays TAKEN: it is still theirs.
+  const pageOrg = (await q.prepare('SELECT org_id FROM status_pages WHERE id = ?').get(MAIN)).org_id;
+  const SUSP = newId();
+  await q.prepare("INSERT INTO organizations (id, name, slug, plan, status, created_at) VALUES (?, 'Gone Co', 'gone-co', 'enterprise', 'active', ?)").run(SUSP, now());
+  await q.prepare(`INSERT INTO status_pages (org_id, slug, name, is_default, published, visibility, domain, domain_verified_at, created_at)
+    VALUES (?, 'gone-co', 'Gone Co', 1, 1, 'public', 'status.gone.example', ?, ?)`).run(SUSP, now(), now());
+  chk('an active organization\'s page answers by slug and by domain',
+    (await raw('/status/gone-co')).status === 200 && (await onHost('status.gone.example', '/')).status === 200
+    && (await raw('/api/public/tls-check?domain=status.gone.example')).status === 200);
+  await q.prepare("UPDATE organizations SET status = 'suspended' WHERE id = ?").run(SUSP);
+  chk('suspended: the page is a 404 by slug', (await raw('/status/gone-co')).status === 404);
+  chk('…its feed too', (await raw('/status/gone-co/feed.xml')).status === 404);
+  chk('…Caddy is told not to mint or renew a certificate for its domain',
+    (await raw('/api/public/tls-check?domain=status.gone.example')).status === 404);
+  const subBefore = Number((await q.prepare('SELECT COUNT(*) c FROM status_subscribers WHERE org_id = ?').get(SUSP)).c);
+  await fetch(`${BASE}/status/gone-co/subscribe`, { method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'email=visitor%40example.com' });
+  chk('…and its subscribe form takes nobody',
+    Number((await q.prepare('SELECT COUNT(*) c FROM status_subscribers WHERE org_id = ?').get(SUSP)).c) === subBefore);
+  chk('…but the slug is still TAKEN',
+    (await call(admin, 'POST', '/api/admin/status-pages', { name: 'Squatter', slug: 'gone-co' })).status === 409);
+  await q.prepare("UPDATE organizations SET status = 'pending' WHERE id = ?").run(SUSP);
+  chk('pending is not served either', (await raw('/status/gone-co')).status === 404);
+  await q.prepare("UPDATE organizations SET status = 'active' WHERE id = ?").run(SUSP);
+  chk('reactivated: the page is back as it was', (await raw('/status/gone-co')).status === 200);
+  chk('none of this touched the other organization\'s page', pageOrg !== SUSP && (await raw('/status')).status === 200);
+
+  // ── an unproven claim does not keep the owner out ─────────────────────────
+  // Typing a name into the form used to reserve it for good: the real owner was
+  // told "already in use" by a page that had proven nothing. The owner can now
+  // take it over — by publishing the proof FIRST, with a record that is the same
+  // on every attempt and bound to their page.
+  const CONTESTED = 'status.contested.example';
+  const CHALLENGE = `_opscat-challenge.${CONTESTED}`;
+  const squatPage = (await q.prepare('SELECT id FROM status_pages WHERE org_id = ?').get(SUSP)).id;
+  await q.prepare("UPDATE status_pages SET domain = ?, domain_token = 'opscat-verify-squat', domain_verified_at = NULL WHERE id = ?")
+    .run(CONTESTED, squatPage);
+  const domainOf = async (id) => (await q.prepare('SELECT domain, domain_verified_at FROM status_pages WHERE id = ?').get(id));
+  // A session of its own: `admin` has nearly spent its per-session bucket by
+  // here, and the calls below would push the sections after this one into 429s.
+  const dom = await login('seed-admin@e2e.test', 'seed-admin-password-1');
+  const OWNER = (await call(dom, 'POST', '/api/admin/status-pages', { name: 'Contest', slug: 'contest' })).j.id;
+  const RIVAL = (await call(dom, 'POST', '/api/admin/status-pages', { name: 'Rival', slug: 'rival' })).j.id;
+  const claim = (id) => call(dom, 'POST', `/api/admin/status-pages/${id}/domain`, { domain: CONTESTED });
+  statusDomains._setTestResolver(stubResolver({}));
+  const contested = await claim(OWNER);
+  chk('a domain another page claims without proof is a 409 that names the record which would move it',
+    contested.status === 409 && contested.j?.record?.host === CHALLENGE
+    && /^opscat-verify-[0-9a-f]{32}$/.test(contested.j?.record?.value || ''), JSON.stringify(contested.j));
+  chk('…and nothing moved', (await domainOf(squatPage)).domain === CONTESTED && (await domainOf(OWNER)).domain === null);
+  chk('…the record is the same on every attempt, so it is published once',
+    (await claim(OWNER)).j?.record?.value === contested.j?.record?.value);
+  statusDomains._setTestResolver(stubResolver({ [CHALLENGE]: [[contested.j.record.value]] }));
+  const rival = await claim(RIVAL);
+  chk('the proof is bound to the page: another page gets a different record and moves nothing',
+    rival.status === 409 && rival.j?.record?.value !== contested.j.record.value
+    && (await domainOf(squatPage)).domain === CONTESTED, JSON.stringify(rival.j));
+  const won = await claim(OWNER);
+  chk('with its record in DNS the domain moves to the owner, already verified',
+    won.status === 200 && won.j?.domain === CONTESTED && !!won.j?.domainVerifiedAt, JSON.stringify(won.j));
+  chk('…the unproven claim is released', (await domainOf(squatPage)).domain === null);
+  chk('…and that is written into the trail of the organization that lost it',
+    await untilAsync(async () => !!(await q.prepare(
+      "SELECT 1 FROM audit_log WHERE org_id = ? AND action = 'status_domain_released'").get(SUSP))));
+  const late = await claim(RIVAL);
+  chk('a PROVEN domain cannot be taken over, whatever is in DNS',
+    late.status === 400 && /already in use/.test(late.j?.error || '')
+    && (await domainOf(OWNER)).domain === CONTESTED, JSON.stringify(late.j));
+  statusDomains._setTestResolver(null);
 
   // ── unpublished pages leak nothing ────────────────────────────────────────
   await patchPage(admin, MAIN, { published: false });

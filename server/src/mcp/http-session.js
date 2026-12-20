@@ -10,6 +10,8 @@ const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/ser
 
 const SESSION_IDLE_TTL_MS = 60 * 60 * 1000; // 1h without a request
 const SESSION_SWEEP_MS = 10 * 60 * 1000;
+const MAX_SESSIONS_PER_USER = 20;
+const MAX_SESSIONS = 2000;
 
 // Per-endpoint cache of live sessions.
 //
@@ -41,7 +43,24 @@ class McpSessionStore {
   // what carries the fresh answer into a server object built once.
   add(sessionId, transport, userId, orgId, ref) {
     const t = Date.now();
+    // Every `initialize` builds a server object and a transport and keeps them
+    // for an idle hour, and a valid token can send `initialize` as often as it
+    // likes. Bounded per person and overall, by retiring the session that has
+    // been quiet longest — a client whose session went answers the 404 above
+    // by reinitializing, which is the documented path.
+    const mine = [...this.sessions].filter(([, s]) => s.userId === userId);
+    if (mine.length >= MAX_SESSIONS_PER_USER) this.evict(mine);
+    if (this.sessions.size >= MAX_SESSIONS) this.evict([...this.sessions]);
     this.sessions.set(sessionId, { transport, userId, orgId, ref, createdAt: t, lastSeenAt: t });
+  }
+
+  // Close and forget the least-recently-used of `entries` ([id, session] pairs).
+  evict(entries) {
+    let oldest = null;
+    for (const e of entries) if (!oldest || e[1].lastSeenAt < oldest[1].lastSeenAt) oldest = e;
+    if (!oldest) return;
+    this.sessions.delete(oldest[0]);
+    Promise.resolve(oldest[1].transport.close()).catch(() => undefined);
   }
 
   remove(sessionId) { this.sessions.delete(sessionId); }
@@ -151,4 +170,5 @@ async function handleMcpRequest(req, res, opts) {
   }
 }
 
-module.exports = { McpSessionStore, isInitializeRequest, mcpOriginGuard, handleMcpRequest };
+module.exports = { McpSessionStore, isInitializeRequest, mcpOriginGuard, handleMcpRequest,
+  MAX_SESSIONS_PER_USER, MAX_SESSIONS };

@@ -29,6 +29,60 @@ const getUserHomeOrg = q.prepare('SELECT org_id FROM users WHERE id = ?');
 const insSession = q.prepare(`INSERT INTO sessions (id, user_id, active_org_id, csrf, created_at, last_used_at, ip, user_agent, impersonator_user_id)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
 const insAudit = q.prepare('INSERT INTO audit_log (org_id, ts, user_id, action, detail) VALUES (?, ?, ?, ?, ?)');
+// The first organization this user belongs to that is actually usable.
+const getUsableMembership = q.prepare(`SELECT m.* FROM memberships m
+  JOIN organizations o ON o.id = m.org_id
+  WHERE m.user_id = ? AND o.status = 'active' ORDER BY m.created_at LIMIT 1`);
+const countOrgsByState = q.prepare(`SELECT COUNT(*) AS total,
+    COUNT(*) FILTER (WHERE o.status <> 'pending') AS decided
+  FROM memberships m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ?`);
+
+/* An organization is usable when it is `active`. Written as ONE predicate
+ * because there are five places that ask it (session, OAuth token, API key, the
+ * MCP transport, the login routes) and the list of states has now grown once:
+ * every one of them compared against the literal 'suspended', so adding
+ * `pending` would have left each of them open by default. Asking "is it
+ * active?" fails closed for a state nobody has invented yet. */
+const { orgUsable, orgUsableSql } = require('./lib/org-state');
+const orgRefusal = (org) => (org && org.status === 'pending'
+  ? 'organization pending approval' : 'organization suspended');
+
+/* The same predicate for the two callers that have no organization row in hand.
+ *
+ * MACHINE credentials — an API key, an agent token, a probe key, a heartbeat
+ * URL — authenticate by their own hash and never loaded the organization, so
+ * suspending one stopped its people and left everything it had installed
+ * ingesting, enrolling and reporting exactly as before. `orgUsableById` is what
+ * those guards ask. Read it as `if (!(await orgUsableById(id)))`: it is async,
+ * and a pending Promise is truthy.
+ *
+ * And the SCHEDULERS, which select their work in SQL: a suspended
+ * organization's checks kept running — outbound requests from our address on
+ * behalf of a tenant we had switched off. `orgUsableSql('o')` (lib/org-state.js)
+ * is the predicate for their JOIN. */
+const orgStatusStmt = q.prepare('SELECT status FROM organizations WHERE id = ?');
+async function orgUsableById(orgId) {
+  if (orgId === null || orgId === undefined) return false;
+  return orgUsable(await orgStatusStmt.get(orgId));
+}
+
+/**
+ * Is this account still waiting for a platform operator? True when EVERY
+ * organization it belongs to is `pending` — the state of a self-service signup
+ * nobody has approved (ee/accounts.js § signup approval).
+ *
+ * The login routes ask this so that no session is minted for such an account.
+ * `requireSession` would refuse every request of that session anyway; not
+ * minting it is what keeps "a pending account holds nothing" literally true.
+ *
+ * ALWAYS read it as `if (await awaitingApproval(id))` — it is async, and a
+ * Promise is truthy: without the await this refuses every login on the instance.
+ * e2e-signup.js signs in an ordinary account for exactly that reason.
+ */
+async function awaitingApproval(userId) {
+  const r = await countOrgsByState.get(userId);
+  return Number(r.total) > 0 && Number(r.decided) === 0;
+}
 
 function parseCookies(req) {
   const out = {};
@@ -136,10 +190,21 @@ async function requireSession(req, res, next) {
   // access record and which the operator's own org cannot see at all.
   if (superOverride && !membership) noteCrossOrgAccess(user, orgId, sid, req);
 
-  const org = await getOrg.get(orgId);
+  let org = await getOrg.get(orgId);
   if (!org) return httpError(res, 401, 'organization missing');
-  if (org.status === 'suspended' && !user.is_super_admin) {
-    return httpError(res, 403, 'organization suspended');
+  if (!orgUsable(org) && !user.is_super_admin) {
+    // Before refusing: does this person belong to an organization that IS
+    // usable? The session starts in the HOME org, so somebody whose home org is
+    // pending or suspended but who was invited into a working one was refused
+    // on every request — including the switch-org call that would have got them
+    // out, because that route sits behind this very middleware.
+    const alt = await getUsableMembership.get(user.id);
+    if (!alt) return httpError(res, 403, orgRefusal(org));
+    membership = alt;
+    orgId = alt.org_id;
+    await setSessionOrg.run(orgId, sid);
+    org = await getOrg.get(orgId);
+    if (!orgUsable(org)) return httpError(res, 403, orgRefusal(org));
   }
   if (!apiLimiter.allow(sid)) return httpError(res, 429, 'rate limit exceeded');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
@@ -227,7 +292,7 @@ async function bearerPrincipal(req, res, next, token) {
     if (!membership) return httpError(res, 403, 'no organization membership');
     const o = await org(orgId);
     if (!o) return httpError(res, 401, 'organization missing');
-    if (o.status === 'suspended' && !user.is_super_admin) return httpError(res, 403, 'organization suspended');
+    if (!orgUsable(o) && !user.is_super_admin) return httpError(res, 403, orgRefusal(o));
     if (!apiTokenLimiter.allow(`t${tok.id}`)) return httpError(res, 429, 'rate limit exceeded');
     user.role = membership.role;
     req.user = user;
@@ -244,7 +309,7 @@ async function bearerPrincipal(req, res, next, token) {
   if (!row.scopes.split(',').includes('api')) return httpError(res, 403, "key lacks scope 'api'");
   const o = await org(row.org_id);
   if (!o) return httpError(res, 401, 'organization missing');
-  if (o.status === 'suspended') return httpError(res, 403, 'organization suspended');
+  if (!orgUsable(o)) return httpError(res, 403, orgRefusal(o));
   if (!apiTokenLimiter.allow(`k${row.id}`)) return httpError(res, 429, 'rate limit exceeded');
   await touchKey.run(now(), row.id);
   // A key is not a person. It acts as the user who created it, so audit entries
@@ -284,6 +349,9 @@ function requireApiKey(scope) {
     if (!row) return httpError(res, 401, 'invalid API key');
     if (!row.scopes.split(',').includes(scope)) return httpError(res, 403, `key lacks scope '${scope}'`);
     if (!ingestLimiter.allow(`k${row.id}`)) return httpError(res, 429, 'rate limit exceeded');
+    // After the limiter, so a key of a suspended organization still cannot be
+    // used to make us run a query per request at any rate it likes.
+    if (!(await orgUsableById(row.org_id))) return httpError(res, 403, 'organization not available');
     await touchKey.run(now(), row.id);
     req.apiKey = row;
     req.orgId = row.org_id;   // ingest is stamped with the key's organization
@@ -434,5 +502,5 @@ function audit(userId, action, detail, orgId = DEFAULT_ORG_ID) {
 module.exports = {
   ROLE_RANK, authLimiter, parseCookies, setSessionCookie, clearSessionCookie,
   createSession, clientIp, requireSession, requireSessionOrToken, requireRole, requireSuperAdmin, requireApiKey,
-  securityHeaders, audit,
+  securityHeaders, audit, awaitingApproval, orgUsable, orgUsableById, orgUsableSql, ingestLimiter,
 };

@@ -380,24 +380,42 @@ async function main() {
     tok2.status === 200 && !!pair.access_token, `${tok2.status} ${JSON.stringify(pair).slice(0, 120)}`);
 
   // ── 6. refresh-token rotation survives parallel reuse ─────────────────────
-  // Same DELETE-is-the-gate shape. Two holders of one refresh token — the
-  // legitimate client and whoever copied it — would otherwise BOTH be handed a
-  // fresh pair, so the stolen copy keeps working forever and its use is never
-  // observed. Rotation without the gate is rotation in name only.
+  // Two holders of one refresh token — the legitimate client and whoever copied
+  // it — must never both end up with a LIVE branch of the grant: the stolen copy
+  // would keep working forever and its use would never be observed.
+  //
+  // This used to assert "exactly one 200, three invalid_grant". It cannot any
+  // more, and that is a decision, not a regression: a presentation of a rotated
+  // token inside the lost-response window whose successor is untouched is
+  // answered (lib/oauth.js § GRACE_MS — the phone app retrying a refresh whose
+  // answer died on the network), and four parallel presentations are, one by
+  // one under the row lock, exactly that. What each later answer does is
+  // INVALIDATE the pair the previous one issued, so the invariant is the one
+  // that mattered all along: one live branch. A holder left with a superseded
+  // pair who presents it is reuse, and the grant is revoked (e2e-mcp).
+  const presented = sha256(pair.refresh_token);
+  const grantId = (await q.prepare("SELECT grant_id FROM oauth_tokens WHERE token_hash = ?").get(presented))?.grant_id;
   const refreshRs = await race(4, () => tokenReq({
     grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: pair.refresh_token,
   }));
-  chk('four parallel uses of ONE refresh token rotate exactly once',
-    countOf(refreshRs, 200) === 1, refreshRs.map((r) => r.status).join(','));
-  chk('…and the losers get invalid_grant rather than a second live grant',
-    refreshRs.filter((r) => r.body.error === 'invalid_grant').length === 3,
-    refreshRs.map((r) => r.body.error || r.status).join(','));
-  const spent = (await q.prepare("SELECT COUNT(*) c FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'")
-    .get(sha256(pair.refresh_token))).c;
-  chk('…and the presented refresh token is consumed', spent === 0, `${spent} rows`);
-  const rotated = refreshRs.find((r) => r.status === 200).body;
+  chk('four parallel uses of ONE refresh token all get an answer, none a 5xx',
+    refreshRs.every((r) => r.status === 200 || r.status === 400), refreshRs.map((r) => r.status).join(','));
+  const liveRefresh = await q.prepare(`SELECT token_hash FROM oauth_tokens WHERE grant_id = ? AND kind = 'refresh'
+    AND rotated_at IS NULL AND revoked_at IS NULL`).all(grantId);
+  chk('…and leave exactly ONE live refresh token in the grant — never a second live branch',
+    !!grantId && liveRefresh.length === 1, `${liveRefresh.length} live`);
+  const liveAccess = (await q.prepare(
+    "SELECT COUNT(*) c FROM oauth_tokens WHERE parent_hash = ? AND kind = 'access'").get(presented)).c;
+  chk('…and exactly one live access token rotated out of it', liveAccess === 1, `${liveAccess} access`);
+  const spent = await q.prepare("SELECT rotated_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'")
+    .get(presented);
+  chk('…and the presented refresh token is consumed (kept only as a rotated tombstone)',
+    !!spent && spent.rotated_at > 0, JSON.stringify(spent));
+  const rotated = refreshRs.find((r) => r.status === 200 && liveRefresh.length === 1
+    && sha256(r.body.refresh_token || '') === liveRefresh[0].token_hash)?.body;
+  chk('…and the live one is a token that was actually handed out', !!rotated);
   const again = await tokenReq({
-    grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: rotated.refresh_token,
+    grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: rotated?.refresh_token,
   });
   const rotated2 = await again.json();
   chk('the NEW refresh token still rotates (one door, not the corridor)',
@@ -440,8 +458,8 @@ async function main() {
   // ── 8. a confirm link counts ONCE against the plan allowance ──────────────
   // `confirm` claims the row with `AND confirmed_at IS NULL`, and `.changes` —
   // not the `row.confirmed_at` read a statement earlier — decides. A confirm
-  // link is clicked twice as a matter of routine: the corporate mail scanner
-  // fetches it, then the human does. Both clicks pass the JS check, both are
+  // link is used twice as a matter of routine: a double-click on the button,
+  // or a form the browser re-posts. Both clicks pass the JS check, both are
   // told "confirmed", and everything that hangs off a confirmation runs twice.
   // The allowance is the number the org is BILLED on, so it is asserted here
   // too — it must move by exactly one, in either direction.
@@ -449,8 +467,13 @@ async function main() {
   const confirmToken = (confirmMail.html.match(/\/status\/confirm\?token=([^"< ]+)/) || [])[1];
   chk('the confirmation mail carries a confirm token', !!confirmToken);
   const before = await plans.usedFor(DEFAULT_ORG_ID, 'statusSubscribers');
-  const confirmRs = await raceText(4, () =>
-    fetch(`${BASE}/status/confirm?token=${confirmToken}`));
+  // The link itself only shows a button (a scanner's GET confirms nothing); the
+  // race is on the button, which a double-click or a replayed form reaches.
+  const pressConfirm = (token) => fetch(`${BASE}/status/confirm`, {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `token=${encodeURIComponent(token)}`,
+  });
+  const confirmRs = await raceText(4, () => pressConfirm(confirmToken));
   chk('four clicks of ONE confirm link confirm exactly once',
     countSaying(confirmRs, 'Subscription confirmed') === 1,
     confirmRs.map((r) => (r.text.includes('Subscription confirmed') ? 'ok' : 'refused')).join(','));
@@ -464,7 +487,7 @@ async function main() {
   // the corridor: a second address's own link still confirms
   const secondMail = await until(() => mailsTo('second@e2e.test')[0]);
   const secondToken = (secondMail.html.match(/\/status\/confirm\?token=([^"< ]+)/) || [])[1];
-  const secondConfirm = await (await fetch(`${BASE}/status/confirm?token=${secondToken}`)).text();
+  const secondConfirm = await (await pressConfirm(secondToken)).text();
   chk('a DIFFERENT subscriber can still confirm (one door, not the corridor)',
     secondConfirm.includes('Subscription confirmed'), secondConfirm.slice(0, 120));
 

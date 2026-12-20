@@ -10,6 +10,7 @@
 const { getSetting, setSetting, getOrgSetting, setOrgSetting } = require('./db');
 const config = require('./config');
 const { encrypt, decrypt } = require('./util');
+const { providerPost } = require('./llm');
 
 const KEYS = { base: 'voice_base_url', model: 'voice_model', key: 'voice_api_key_enc' };
 
@@ -120,28 +121,17 @@ async function transcribeWith(cfg, audio, mime, { timeoutMs = 30000 } = {}) {
   const fd = new FormData();
   fd.append('file', new Blob([audio], { type: mime || 'audio/webm' }), `chunk.${ext}`);
   fd.append('model', cfg.model);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const resp = await fetch(`${cfg.baseUrl}/audio/transcriptions`, {
-      method: 'POST',
-      signal: ctl.signal,
-      headers: { Authorization: `Bearer ${cfg.apiKey}` },
-      body: fd,
-    });
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(`voice endpoint answered ${resp.status}: ${body.slice(0, 200)}`);
-    }
-    const data = await resp.json();
-    if (typeof data?.text !== 'string') throw new Error('voice response carried no text');
-    return data.text.trim();
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error(`voice endpoint timed out after ${timeoutMs}ms`);
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
+  // Serialised here rather than handed to `fetch`, because an org-scoped URL
+  // does not go through `fetch` (llm.js § providerPost) and the guarded path
+  // takes bytes. `Response` is the multipart encoder the runtime already has.
+  const encoded = new Response(fd);
+  const data = await providerPost(cfg, '/audio/transcriptions', {
+    label: 'voice', timeoutMs,
+    headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': encoded.headers.get('content-type') },
+    body: Buffer.from(await encoded.arrayBuffer()),
+  });
+  if (typeof data?.text !== 'string') throw new Error('voice response carried no text');
+  return data.text.trim();
 }
 
 module.exports = { resolveConfig, resolvePlatform, statusFor, saveOrgConfig, savePlatformConfig, platformStatus, transcribe, transcribePlatform, testWav };

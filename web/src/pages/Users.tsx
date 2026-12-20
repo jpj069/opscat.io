@@ -47,6 +47,12 @@ export default function Users() {
     try { await api.patch(`/api/admin/users/${u.id}`, { active }); load(); }
     catch (e) { setErr(e instanceof ApiError ? e.message : 'update failed'); }
   };
+  // An invitation to an existing account is this organization's to take back
+  // until it is accepted; nothing else about that account is.
+  const withdraw = async (u: UserRow) => {
+    try { await api.patch(`/api/admin/users/${u.id}`, { revokeInvitation: true }); load(); }
+    catch (e) { setErr(e instanceof ApiError ? e.message : 'could not withdraw the invitation'); }
+  };
   const reset = async (u: UserRow) => {
     try {
       const r = await api.patch<InviteResult>(`/api/admin/users/${u.id}`, { resetPassword: true });
@@ -105,9 +111,13 @@ export default function Users() {
                     name is a second line longer than the row, so this line is the
                     e-mail's job — the uuid stays reachable, on hover, for the one
                     person who needs to paste it into a query. */}
-                <span className="mono text-2xs text-text3" title={u.id}
+                {/* One word for an invitation: this column is the sticky one, so on
+                    a phone it is the only place that says so, and a sentence was cut
+                    off at both widths ("has not accepte…"). */}
+                <span className="mono text-2xs text-text3"
+                  title={u.invitation ? 'has not accepted the invitation yet' : u.id}
                   style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                    display: 'block' }}>{u.id.slice(0, 8)}…</span>
+                    display: 'block' }}>{u.invitation ? 'invited' : `${u.id.slice(0, 8)}…`}</span>
               </span>
             </span>
             {/* email */}
@@ -128,7 +138,9 @@ export default function Users() {
             <span className="mono text-xs text-text2">{relTime(u.lastSeenAt)}</span>
             {/* actions */}
             <span className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              {isAdmin ? (
+              {isAdmin && u.invitation ? (
+                <Button size="sm" variant="danger" onClick={() => withdraw(u)}>Withdraw invitation</Button>
+              ) : isAdmin ? (
                 <>
                   <Button size="sm" onClick={() => setEdit(u)}>Edit</Button>
                   {u.id !== app.user?.id && (
@@ -210,7 +222,8 @@ function InviteModal({ onClose, onSaved, onSecret }:
       onSecret(r.invited
         ? { title: 'Invitation sent',
             hint: 'The link works once and expires in 7 days. Nothing to hand over — they '
-              + 'activate the account themselves.',
+              + 'activate the account themselves. Someone who already has an OpsCat account '
+              + 'joins when they accept, and is listed as invited until then.',
             sentTo: r.email }
         : { title: 'User created',
             hint: r.mailFailed

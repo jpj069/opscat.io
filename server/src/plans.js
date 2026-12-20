@@ -38,24 +38,32 @@ const config = require('./config');
 // Free org runs the full ladder over e-mail, chat, ntfy, Pushover and Web Push;
 // a self-hoster brings their own provider credentials and is unaffected either
 // way, which is the entire point of the adapter in lib/telephony.js.
+//
+// MAIL: `mailsPerDay` is how many recipients an organization may mail in a UTC
+// day through OUR transport (lib/org-mail.js) — alert rules and status-page
+// notifications. It is on every tier including Enterprise, because what it
+// protects is the sender reputation every other tenant's alerts ride on.
 const PLANS = {
   free: {
     key: 'free', name: 'Free', priceMonthly: 0, priceYearly: 0,
     limits: { users: 3, retentionDays: 7, checks: 3, managedLocations: 5, minIntervalS: 60, snmpTargets: 2,
-      agents: 2, apiKeys: 2, syslogEndpoints: 1, ingestLinesPerDay: 50000, statusSubscribers: 50 },
+      agents: 2, apiKeys: 2, syslogEndpoints: 1, ingestLinesPerDay: 50000, statusSubscribers: 50,
+      mailsPerDay: 100, ingestEventsPerDay: 5000 },
     features: ['email_alerts', 'multi_org'],
   },
   pro: {
     key: 'pro', name: 'Pro', priceMonthly: 29, priceYearly: 290,
     limits: { users: 10, retentionDays: 30, checks: 25, managedLocations: 10, minIntervalS: 30, snmpTargets: 20,
-      agents: 25, apiKeys: 10, syslogEndpoints: 3, ingestLinesPerDay: 1000000, statusSubscribers: 500 },
+      agents: 25, apiKeys: 10, syslogEndpoints: 3, ingestLinesPerDay: 1000000, statusSubscribers: 500,
+      mailsPerDay: 1000, ingestEventsPerDay: 50000 },
     features: ['email_alerts', 'teams_alerts', 'webhook_alerts', 'google_sso', 'otlp',
       'sentry', 'multi_org', 'status_domain', 'sms', 'voice'],
   },
   business: {
     key: 'business', name: 'Business', priceMonthly: 99, priceYearly: 990,
     limits: { users: 30, retentionDays: 90, checks: 100, managedLocations: 25, minIntervalS: 15, snmpTargets: -1,
-      agents: -1, apiKeys: 50, syslogEndpoints: 10, ingestLinesPerDay: 10000000, statusSubscribers: 5000 },
+      agents: -1, apiKeys: 50, syslogEndpoints: 10, ingestLinesPerDay: 10000000, statusSubscribers: 5000,
+      mailsPerDay: 5000, ingestEventsPerDay: 500000 },
     features: ['email_alerts', 'teams_alerts', 'webhook_alerts', 'google_sso', 'otlp',
       'sentry', 'priority_support', 'sensor_autoprovision', 'bridge', 'multi_org',
       'status_domain', 'status_whitelabel', 'status_css', 'sms', 'voice'],
@@ -63,7 +71,8 @@ const PLANS = {
   enterprise: {
     key: 'enterprise', name: 'Enterprise', priceMonthly: null, priceYearly: null,
     limits: { users: -1, retentionDays: 365, checks: -1, managedLocations: -1, minIntervalS: 15, snmpTargets: -1,
-      agents: -1, apiKeys: -1, syslogEndpoints: -1, ingestLinesPerDay: -1, statusSubscribers: -1 },
+      agents: -1, apiKeys: -1, syslogEndpoints: -1, ingestLinesPerDay: -1, statusSubscribers: -1,
+      mailsPerDay: 25000, ingestEventsPerDay: -1 },
     features: ['email_alerts', 'teams_alerts', 'webhook_alerts', 'google_sso', 'saml_sso',
       'scim', 'otlp', 'sentry', 'priority_support', 'sensor_autoprovision', 'premium_locations', 'sla',
       'bridge', 'multi_org', 'status_domain', 'status_whitelabel', 'status_css', 'status_pages_multi',
@@ -241,6 +250,30 @@ async function ingestLinesToday(orgId) {
 }
 
 // Returns {ok, limit, used} — ok=false means today's log line allowance is spent.
+// Events pushed STRAIGHT at the event endpoints (/v1/ingest/events, the webhook
+// and Sentry receivers, OTLP span errors). They write no log line, so the line
+// allowance above never saw them — and each new name is a row in PostgreSQL,
+// the expensive store, at whatever rate the key's limiter allows (864 000 a
+// day). Counted in memory, written behind to `day_budgets` (lib/day-budget.js).
+const eventBudget = require('./lib/day-budget').dayBudget('events');
+async function takeIngestEvents(orgId, n = 1) {
+  if (!enforce) return { ok: true, limit: -1, used: 0 };
+  const org = await orgPlanStmt.get(orgId);
+  return eventBudget.take(orgId, n, limitFor(org ? org.plan : 'free', 'ingestEventsPerDay'));
+}
+
+// Speech chunks an organization may have transcribed on the PLATFORM's key in a
+// day. One number for every tier: the Bridge is a Business feature to begin
+// with, and what this bounds is our provider bill, not a product allowance.
+// ~55 hours of speech at ten seconds a chunk. An organization on its own key
+// spends its own money and is never asked.
+const STT_PLATFORM_CHUNKS_PER_DAY = 20000;
+const sttBudget = require('./lib/day-budget').dayBudget('stt');
+function takePlatformStt(orgId, n = 1, limit = STT_PLATFORM_CHUNKS_PER_DAY) {
+  if (!enforce) return { ok: true, limit: -1, used: 0 };
+  return sttBudget.take(orgId, n, limit);
+}
+
 async function checkIngestVolume(orgId) {
   if (!enforce) return { ok: true, limit: -1, used: 0 };
   const org = await orgPlanStmt.get(orgId);
@@ -299,5 +332,7 @@ function minIntervalFor(planKey) {
 }
 
 module.exports = { PLANS, planFor, hasFeature, checkLimit, insertWithinLimit, usedFor, limitFor,
-  setEnforce, publicPlans, minIntervalFor, checkIngestVolume, ingestLinesToday,
+  setEnforce, publicPlans, minIntervalFor, checkIngestVolume, ingestLinesToday, takeIngestEvents,
+  _resetEventBudget: () => eventBudget.reset(),
+  takePlatformStt, STT_PLATFORM_CHUNKS_PER_DAY, _resetSttBudget: () => sttBudget.reset(),
   retentionDaysFor, retentionCapFor };

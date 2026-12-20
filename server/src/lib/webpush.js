@@ -20,7 +20,10 @@
  * reports the failure — but "Add to Home Screen first" is not a thing anyone
  * guesses from a permission prompt that never appears.
  */
+const https = require('https');
 const webpush = require('web-push');
+const ssrf = require('./ssrf');
+const providerError = require('./provider-error');
 const { getSetting, setSetting } = require('../db');
 const q = require('../db/shim');
 const config = require('../config');
@@ -62,6 +65,25 @@ function isSubscription(v) {
     && !!v.keys && typeof v.keys.p256dh === 'string' && typeof v.keys.auth === 'string';
 }
 
+/**
+ * The endpoint is a URL the BROWSER handed us, which is to say a URL a person
+ * can type: the route takes any `https://` string, and the push library then
+ * opens a connection to it with a signed request. Without this it was a way to
+ * make the server call an address inside its own network.
+ *
+ * Checked at send time, on the address the socket is opened to — a literal here,
+ * a name through the agent's lookup — and not only when the subscription is
+ * stored: DNS changes after a row is written.
+ * @returns {Promise<import('https').Agent>} the agent to send with
+ */
+async function guardEndpoint(endpoint) {
+  const allow = ssrf.privateTargetsAllowed();
+  let host;
+  try { host = new URL(endpoint).hostname.replace(/^\[|\]$/g, ''); } catch { throw new Error('push endpoint is not a URL'); }
+  await ssrf.assertPublicHost(host, allow);
+  return new https.Agent({ lookup: ssrf.guardedLookup(allow) });
+}
+
 const dropMethod = q.prepare('DELETE FROM contact_methods WHERE id = ?');
 
 /**
@@ -79,10 +101,12 @@ async function send(subscription, { title, body, url }, methodId = null) {
     `mailto:${config.pushContact || 'ops@' + new URL(config.baseUrl).hostname}`,
     k.publicKey, k.privateKey,
   );
+  const agent = await guardEndpoint(subscription.endpoint);
   try {
     await webpush.sendNotification(subscription, JSON.stringify({ title, body, url, ts: now() }), {
       TTL: 3600,
       urgency: 'high',
+      agent,
     });
   } catch (err) {
     const status = err && err.statusCode;
@@ -90,8 +114,13 @@ async function send(subscription, { title, body, url }, methodId = null) {
       await dropMethod.run(methodId);
       throw new Error('push subscription expired — the browser has been removed');
     }
-    throw new Error(`push ${status || ''}: ${String(err && err.body ? err.body : err.message).slice(0, 200)}`);
+    // A push service is whatever host the subscription named — a URL a person
+    // can type — so its answer is relayed as a status and a code, never as the
+    // body (lib/provider-error.js). No status means the request never got an
+    // answer: that message is the library's or the guard's, not the host's.
+    if (status) throw new Error(providerError.describe('push service', status, err.body));
+    throw new Error(`push failed: ${String((err && (err.code || err.message)) || 'unknown error').slice(0, 120)}`);
   }
 }
 
-module.exports = { publicKey, isSubscription, send };
+module.exports = { publicKey, isSubscription, send, guardEndpoint };

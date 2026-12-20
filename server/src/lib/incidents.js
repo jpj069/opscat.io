@@ -161,8 +161,13 @@ async function cleanComponents(orgId, raw) {
 // ---- verbs -----------------------------------------------------------------
 // create: declare dialog v2 / promote / MCP / (later) flows. `components` is
 // a cleaned array from cleanComponents; assigneeId must be an org member.
-async function create(orgId, userId, { title, severity, message, components, assigneeId, linkCaseId, linkEventId }) {
+async function create(orgId, userId, { title, severity, message, components, assigneeId: wanted, linkCaseId, linkEventId }) {
   const t = now();
+  // The routes refuse a stranger with a 400; this is the floor under every
+  // other caller (MCP, promote, flows). `assign()` has always checked, and
+  // create did not — so the id of somebody in ANOTHER organization became the
+  // assignee, and their name was printed into this one's timeline.
+  const assigneeId = wanted && (await q.member.get(wanted, orgId)) ? wanted : null;
   // withTx, never db.transaction: better-sqlite3 COMMITs when its callback
   // RETURNS, so an async callback commits immediately and every awaited write
   // below would land outside the transaction with nothing reporting it.

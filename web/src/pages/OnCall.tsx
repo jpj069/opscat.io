@@ -878,7 +878,9 @@ function MyOnCallTab() {
         <div className="card-title" style={{ marginBottom: 4 }}>How I want to be reached</div>
         <div className="text-sm text-text2" style={{ marginBottom: 12 }}>
           These belong to you, not to the organisation — the same account in two workspaces
-          has one phone. Nobody else can see the addresses.
+          has one phone. Nobody else can see the addresses. A phone number is verified per
+          organisation, though: the code is sent by this organisation&rsquo;s provider, so it proves
+          the number for this organisation&rsquo;s alerts only.
           {me.methods.length === 0 && <> Until you add one, alerts go to <b>{me.fallbackEmail}</b>.</>}
         </div>
 
@@ -890,11 +892,19 @@ function MyOnCallTab() {
                   <span className="row row-wrap" style={{ gap: 6 }}>
                     <StatusPill text={kindLabel(m.kind)}
                       color={METERED.includes(m.kind) ? SEV.purple : SEV.info} />
-                    {m.needsVerification && <StatusPill text="Unverified" color={SEV.high} />}
+                    {/* Per organisation (a code proves a number to the provider that
+                        sent it), so the pill says WHERE it is or is not verified. */}
+                    {m.needsVerification && (
+                      <StatusPill text={m.verifiedElsewhere ? 'Not verified here' : 'Unverified'} color={SEV.high} />
+                    )}
+                    {METERED.includes(m.kind) && !m.needsVerification && (
+                      <StatusPill text="Verified here" color={SEV.green} />
+                    )}
                   </span>
                   <span className="row row-wrap" style={{ gap: 6 }}>
                     {m.needsVerification && (
-                      <Button size="sm" disabled={busy} onClick={() => sendCode(m.id)}>Verify</Button>
+                      <Button size="sm" disabled={busy} onClick={() => sendCode(m.id)}>
+                        {m.verifiedElsewhere ? 'Verify here' : 'Verify'}</Button>
                     )}
                     {!m.blockedReason && m.kind !== 'voice' && (
                       <Button size="sm" disabled={busy} onClick={() => testMethod(m.id)}

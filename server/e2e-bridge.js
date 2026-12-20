@@ -13,6 +13,16 @@
  * pagination, token grants (room, TTL, identity, publish rights), webhook
  * signature verification -> presence mirror, and audit attribution.
  *
+ * And the media-server half of close/remove (lib/livekit-rooms.js): a LiveKit
+ * RoomService STUB on :3185 records every Twirp call, and each recorded JWT is
+ * VERIFIED (HMAC over header.payload with the configured secret, by hand — not
+ * by the SDK under test) before its grant is believed. Pinned: DeleteRoom on
+ * close, nothing on a breakout close, RemoveParticipant for a removed member /
+ * a deactivated account / a webhook arrival who may no longer be there,
+ * DeleteRoom on org suspend + delete, nothing for another org's room, and a
+ * sidecar answering 500 (retried, then LOGGED without the token) or 401 (not
+ * retried) leaving the close itself a 200.
+ *
  *   cd server && node e2e-bridge.js
  */
 const fs = require('fs');
@@ -20,7 +30,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const { chk, untilAsync, report, onExit, die } = require('./e2e-lib').harness();
+const { chk, until, untilAsync, report, onExit, die } = require('./e2e-lib').harness();
 
 // Environment BEFORE any src/ require — db.js and config.js are singletons.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'opscat-bridge-'));
@@ -37,6 +47,9 @@ process.env.OPSCAT_ALLOW_PRIVATE_TARGETS = '1';
 process.env.OPSCAT_LIVEKIT_URL = 'wss://rt.e2e.test';
 process.env.OPSCAT_LIVEKIT_API_KEY = 'opscat';
 process.env.OPSCAT_LIVEKIT_API_SECRET = 'e2e-livekit-secret-0123456789abcdef';
+// The server→sidecar API host (RoomService). Points at the stub below; the
+// browser-facing URL above stays a wss:// one, as in production.
+process.env.OPSCAT_LIVEKIT_INTERNAL_URL = 'http://127.0.0.1:3185';
 process.env.OPSCAT_ADMIN_EMAIL = 'seed-admin@e2e.test';
 process.env.OPSCAT_ADMIN_PASSWORD = 'seed-admin-password-1';
 
@@ -105,6 +118,44 @@ async function webhook(bodyObj, { tamper = false } = {}) {
   return { status: r.status, j };
 }
 
+// ── LiveKit RoomService stub ──────────────────────────────────────────────
+// Records every call; `lk.status` is what it answers. The JWT is verified here
+// with node's crypto against the configured secret, so a token signed with
+// anything else — or not signed at all — records sigOk:false.
+const LK_SECRET = process.env.OPSCAT_LIVEKIT_API_SECRET;
+const lk = { status: 200, reqs: [] };
+function verifyJwt(auth) {
+  const m = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(auth || '');
+  if (!m) return { sigOk: false, claims: null };
+  let header;
+  let claims;
+  try {
+    header = JSON.parse(Buffer.from(m[1], 'base64url').toString());
+    claims = JSON.parse(Buffer.from(m[2], 'base64url').toString());
+  } catch { return { sigOk: false, claims: null }; }
+  const want = crypto.createHmac('sha256', LK_SECRET).update(`${m[1]}.${m[2]}`).digest();
+  const got = Buffer.from(m[3], 'base64url');
+  const sigOk = header.alg === 'HS256' && got.length === want.length && crypto.timingSafeEqual(got, want);
+  return { sigOk, claims };
+}
+const lkStub = require('http').createServer((rq, rs) => {
+  let buf = '';
+  rq.on('data', (c) => { buf += c; });
+  rq.on('end', () => {
+    let body = null;
+    try { body = JSON.parse(buf); } catch { /* recorded as null */ }
+    const method = (/^\/twirp\/livekit\.RoomService\/(\w+)$/.exec(rq.url || '') || [])[1] || `?${rq.url}`;
+    lk.reqs.push({ method, body, ...verifyJwt(rq.headers.authorization), status: lk.status });
+    rs.statusCode = lk.status;
+    rs.setHeader('content-type', 'application/json');
+    rs.end(lk.status === 200 ? '{}' : JSON.stringify({ code: lk.status === 401 ? 'unauthenticated' : 'internal', msg: 'stub says no' }));
+  });
+});
+// What the app logs: the failure has to be visible, and must not carry the key.
+const errLines = [];
+const origErr = console.error;
+console.error = (...a) => { errLines.push(a.map(String).join(' ')); origErr(...a); };
+
 async function waitForServer() {
   for (let i = 0; i < 50; i++) {
     try {
@@ -118,6 +169,11 @@ async function waitForServer() {
 
 async function main() {
   chk('server boots and answers /api/health', await waitForServer());
+  await new Promise((r) => lkStub.listen(3185, '127.0.0.1', r));
+  onExit(() => lkStub.close());
+  const media = require('./src/lib/livekit-rooms');
+  const nm = (orgId, id) => `br-${orgId}-${id}`;
+  const since = (mark) => lk.reqs.slice(mark);
 
   // ── fixtures ──────────────────────────────────────────────────────────────
   const otherOrgId = newId();
@@ -376,8 +432,24 @@ async function main() {
   // ── close ─────────────────────────────────────────────────────────────────
   const cDenied = await call(M, 'POST', `/api/room/${roomId}/close`);
   chk('member cannot close -> 403', cDenied.status === 403, `got ${cDenied.status}`);
+  // Everything above — the breakout close, a refused close, an allowed member
+  // connecting — must have left LiveKit alone. A DeleteRoom for a breakout
+  // would hang up the whole war room: a breakout is not a media room.
+  chk('nothing reached LiveKit before the first close (breakout close and refused close included)',
+    lk.reqs.length === 0, JSON.stringify(lk.reqs.map((r) => [r.method, r.body])));
   const closed = await call(L, 'POST', `/api/room/${roomId}/close`);
   chk('lead closes the bridge', closed.status === 200 && closed.j?.ok === true);
+  const del1 = await until(() => lk.reqs.find((r) => r.method === 'DeleteRoom'
+    && r.body?.room === nm(DEFAULT_ORG_ID, roomId)));
+  chk('close sends LiveKit DeleteRoom for exactly this room',
+    !!del1 && lk.reqs.length === 1, JSON.stringify(lk.reqs.map((r) => [r.method, r.body])));
+  chk('…with a JWT that verifies against the configured API secret', !!del1 && del1.sigOk === true);
+  const dv = (del1 && del1.claims && del1.claims.video) || {};
+  const nowLk = Math.floor(Date.now() / 1000);
+  chk('…granting roomCreate + roomAdmin on THIS room only, for about a minute, joining nothing',
+    dv.roomCreate === true && dv.roomAdmin === true && dv.room === nm(DEFAULT_ORG_ID, roomId) && !dv.roomJoin
+    && del1.claims.iss === 'opscat' && del1.claims.exp > nowLk && del1.claims.exp <= nowLk + 70,
+    JSON.stringify(del1 && del1.claims));
   const st = await call(M, 'GET', `/api/room/${roomId}`);
   chk('room reads closed', st.j?.room?.status === 'closed' && st.j?.room?.closedAt > 0);
   const tokClosed = await call(M, 'POST', `/api/room/${roomId}/token`);
@@ -396,6 +468,21 @@ async function main() {
     !!await untilAsync(() => q.prepare(`SELECT 1 FROM audit_log WHERE org_id = ? AND user_id = ? AND action = 'bridge_close'`)
       .get(DEFAULT_ORG_ID, lead.id)));
 
+  // Joining a closed bridge recreates the LiveKit room (rooms are made on
+  // join) — with a token issued before the close, or after a DeleteRoom that
+  // never arrived. The webhook guard deletes it again and mirrors nothing.
+  const connLines = async () => (await call(M, 'GET', `/api/room/${roomId}/feed?limit=500`)).j.items
+    .filter((i) => /member connected/.test(i.body)).length;
+  const connBefore = await connLines();
+  let mark = lk.reqs.length;
+  const lateJoin = await webhook(evJoin);
+  chk('a join into a CLOSED bridge is answered 200', lateJoin.status === 200, `got ${lateJoin.status}`);
+  chk('…and deletes the LiveKit room again',
+    !!await until(() => since(mark).find((r) => r.method === 'DeleteRoom' && r.body?.room === nm(DEFAULT_ORG_ID, roomId))));
+  conn = await q.prepare('SELECT connected FROM bridge_participants WHERE room_id = ? AND user_id = ?').get(roomId, member.id);
+  chk('…without mirroring the arrival into presence or the feed',
+    conn?.connected === 0 && (await connLines()) === connBefore, `${JSON.stringify(conn)} lines ${connBefore}`);
+
   // ── browser-side headers: CSP + Permissions-Policy must carry the Bridge ──
   // The class of bug nothing else catches: server green, browser refuses the
   // signal WebSocket (connect-src) or the microphone (Permissions-Policy).
@@ -413,6 +500,262 @@ async function main() {
   chk('SSE stream is served', sse.status === 200
     && /text\/event-stream/.test(sse.headers.get('content-type') || ''), sse.headers.get('content-type') || '');
   ac.abort();
+
+  // ── bounds: breakouts, chunk size, the transcription switch, the test button ─
+  // Fresh sessions: the ones above have spent most of their per-session bucket.
+  const L2 = await login('lead@e2e.test');
+  const M2 = await login('member@e2e.test');
+  const A2 = await login('orgadmin@e2e.test');
+  const mkIncident = async (title) => Number(await q.prepare(`INSERT INTO incidents (org_id, title, severity, status, started_at)
+    VALUES (?, ?, 70, 'investigating', ?)`).insert(DEFAULT_ORG_ID, title, now()));
+  const room2 = (await call(L2, 'POST', `/api/incidents/${await mkIncident('Second')}/room`)).j?.room?.id;
+  chk('a second room opens for the bounds section', !!room2);
+  const made = [];
+  for (let i = 0; i < 21; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    made.push((await call(M2, 'POST', `/api/room/${room2}/groups`, { name: `G${i}` })).status);
+  }
+  chk('a room takes twenty breakouts and refuses the twenty-first',
+    made.slice(0, 20).every((x) => x === 200) && made[20] === 409, made.join(','));
+  chk('…and no twenty-first row was written',
+    Number((await q.prepare('SELECT COUNT(*) c FROM bridge_groups WHERE room_id = ?').get(room2)).c) === 20);
+
+  const big = await postAudio(M2, `/api/room/${room2}/transcribe`, Buffer.alloc(1200 * 1024, 7));
+  chk('a speech chunk over 1 MB is refused before it is read', big.status === 413, `got ${big.status}`);
+
+  // The switch the schema has always described and no request could set.
+  const badTx = await call(A2, 'PATCH', '/api/admin/settings', { bridge_transcription: 'maybe' });
+  chk('bridge_transcription takes "0" or "1" and nothing else', badTx.status === 400, `got ${badTx.status}`);
+  const offTx = await call(A2, 'PATCH', '/api/admin/settings', { bridge_transcription: '0' });
+  chk('an admin can switch the live transcript off', offTx.status === 200, `got ${offTx.status} ${JSON.stringify(offTx.j)}`);
+  chk('…and reads the switch back',
+    (await call(A2, 'GET', '/api/admin/settings')).j?.bridge_transcription === '0');
+  const quiet = await call(L2, 'POST', `/api/incidents/${await mkIncident('Third')}/room`);
+  chk('a room opened afterwards has transcription off', quiet.j?.room?.transcription === false,
+    JSON.stringify(quiet.j?.room));
+  const refusedTx = await postAudio(M2, `/api/room/${quiet.j?.room?.id}/transcribe`, audio);
+  chk('…and takes no speech', refusedTx.status === 409, `got ${refusedTx.status}`);
+  chk('the room that was already open keeps its setting',
+    (await call(M2, 'GET', `/api/room/${room2}`)).j?.room?.transcription === true);
+  await call(A2, 'PATCH', '/api/admin/settings', { bridge_transcription: '1' });
+
+  // On the platform's key a day has an allowance; on the organization's own it
+  // has none. Enforcement is switched on around these checks — this file runs
+  // in the community edition, where a self-hoster's "platform" key is their own.
+  const sttPort = sttStub.address().port;
+  await voiceMod.savePlatformConfig({ baseUrl: `http://127.0.0.1:${sttPort}`, model: 'whisper-platform', apiKey: 'pf-key' });
+  await voiceMod.saveOrgConfig(DEFAULT_ORG_ID, { baseUrl: '', model: '', apiKey: '' });
+  await q.prepare("UPDATE organizations SET plan = 'enterprise' WHERE id = ?").run(DEFAULT_ORG_ID);
+  plans.setEnforce(true);
+  plans._resetSttBudget();
+  plans.takePlatformStt(DEFAULT_ORG_ID, plans.STT_PLATFORM_CHUNKS_PER_DAY - 1);
+  const lastOne = await postAudio(M2, `/api/room/${room2}/transcribe`, audio);
+  chk('on the platform key the last chunk of the day is transcribed', lastOne.status === 200, `got ${lastOne.status} ${JSON.stringify(lastOne.j)}`);
+  const feedBefore = Number((await q.prepare("SELECT COUNT(*) c FROM bridge_feed WHERE room_id = ? AND kind = 'transcript'").get(room2)).c);
+  const overDay = await postAudio(M2, `/api/room/${room2}/transcribe`, audio);
+  chk('…and the next one is refused, saying what to do about it',
+    overDay.status === 429 && /own speech-to-text key/.test(overDay.j?.error || ''), `got ${overDay.status} ${overDay.j?.error}`);
+  chk('…with nothing written to the feed',
+    Number((await q.prepare("SELECT COUNT(*) c FROM bridge_feed WHERE room_id = ? AND kind = 'transcript'").get(room2)).c) === feedBefore);
+  await voiceMod.saveOrgConfig(DEFAULT_ORG_ID, { baseUrl: `http://127.0.0.1:${sttPort}`, model: 'whisper-e2e', apiKey: 'stt-key' });
+  const ownKey = await postAudio(M2, `/api/room/${room2}/transcribe`, audio);
+  chk('with its own key the organization is not asked about the allowance', ownKey.status === 200, `got ${ownKey.status}`);
+  plans.setEnforce(false);
+  plans._resetSttBudget();
+
+  // The test buttons spend a real request on the effective key.
+  const tests = [];
+  for (let i = 0; i < 4; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    tests.push((await call(A2, 'POST', i % 2 ? '/api/admin/voice/test' : '/api/admin/ai/test')).status);
+  }
+  chk('the AI and voice test buttons share a small allowance per organization',
+    tests.filter((x) => x === 429).length >= 2 && tests[3] === 429, tests.join(','));
+
+  // ── the media server: removals, other tenants, suspend/delete, failures ──
+  // The sessions of the bounds section still have room in their API bucket,
+  // and the sign-in limiter (10 a minute per address) has room for one more:
+  // the platform operator's, below.
+  const A3 = A2;
+  const L3 = L2;
+  const O3 = O;
+  const outsider = { id: O.user?.id };
+  const quietId = quiet.j?.room?.id;
+  const openDefault = [nm(DEFAULT_ORG_ID, room2), nm(DEFAULT_ORG_ID, quietId)].sort();
+  const mkBridge = async (orgId, title) => {
+    const inc = Number(await q.prepare(`INSERT INTO incidents (org_id, title, severity, status, started_at)
+      VALUES (?, ?, 70, 'investigating', ?)`).insert(orgId, title, now()));
+    return Number(await q.prepare(`INSERT INTO bridges (org_id, incident_id, status, transcription, created_at)
+      VALUES (?, ?, 'open', 0, ?)`).insert(orgId, inc, now()));
+  };
+  const oRoomA = await mkBridge(otherOrgId, 'Other A');
+  const oRoomB = await mkBridge(otherOrgId, 'Other B');
+  const guest = await mkUser('guest@e2e.test', 'analyst', DEFAULT_ORG_ID);
+  await addMembership(guest.id, otherOrgId, 'analyst');
+  const solo = await mkUser('solo@e2e.test', 'analyst', DEFAULT_ORG_ID);
+  const root = await mkUser('root@e2e.test', 'admin', DEFAULT_ORG_ID);
+  await q.prepare('UPDATE users SET is_super_admin = 1 WHERE id = ?').run(root.id);
+  // The platform console (routes/superadmin.js) is Enterprise and is not in
+  // the community build of this file; its suspend/delete checks run only where
+  // it exists, and say so where it does not.
+  const hasConsole = fs.existsSync(path.join(__dirname, 'src', 'routes', 'superadmin.js'));
+  const R = hasConsole ? await login('root@e2e.test') : null;
+  if (hasConsole) chk('a platform operator signs in for the suspend/delete checks', !!R.cookie && !!R.csrf, `status ${R.status}`);
+  const rmFor = (reqs, identity) => reqs.filter((r) => r.method === 'RemoveParticipant' && r.body?.identity === identity);
+  const roomsOf = (reqs) => reqs.map((r) => r.body?.room).sort();
+
+  // Another org's room id, typed into this org's URL: 404, and nothing sent.
+  // The sentinel is a legitimate close the outsider makes in THEIR org right
+  // after — once it has arrived, a stray from the refused one would have too.
+  mark = lk.reqs.length;
+  const xClose = await call(O3, 'POST', `/api/room/${room2}/close`);
+  chk('closing another org\'s room -> 404', xClose.status === 404, `got ${xClose.status}`);
+  const ownClose = await call(O3, 'POST', `/api/room/${oRoomA}/close`);
+  chk('…the outsider closes a room of their own org', ownClose.status === 200, `got ${ownClose.status}`);
+  await until(() => since(mark).some((r) => r.body?.room === nm(otherOrgId, oRoomA)));
+  chk('…and LiveKit hears about THAT room only — nothing names the foreign one',
+    since(mark).length === 1 && since(mark)[0].method === 'DeleteRoom' && since(mark)[0].body.room === nm(otherOrgId, oRoomA),
+    JSON.stringify(since(mark).map((r) => [r.method, r.body])));
+  chk('…and the foreign room is still open in the database',
+    (await q.prepare('SELECT status FROM bridges WHERE id = ?').get(room2))?.status === 'open');
+
+  // Removing a member from THIS org disconnects them from this org's open rooms.
+  mark = lk.reqs.length;
+  const rmv = await call(A3, 'PATCH', `/api/admin/users/${guest.id}`, { remove: true });
+  chk('an admin removes a member who belongs elsewhere too', rmv.status === 200 && rmv.j?.removed === true,
+    `got ${rmv.status} ${JSON.stringify(rmv.j)}`);
+  await until(() => rmFor(since(mark), guest.id).length >= 2);
+  const gReqs = rmFor(since(mark), guest.id);
+  chk('…RemoveParticipant for them in every open room of this org, and no other room',
+    JSON.stringify(roomsOf(gReqs)) === JSON.stringify(openDefault) && since(mark).length === gReqs.length,
+    JSON.stringify(since(mark).map((r) => [r.method, r.body])));
+  chk('…each with a verified JWT granting roomAdmin on that room only (no roomCreate)',
+    gReqs.length === 2 && gReqs.every((r) => r.sigOk && r.claims?.video?.roomAdmin === true
+      && r.claims.video.room === r.body.room && !r.claims.video.roomCreate && !r.claims.video.roomJoin),
+    JSON.stringify(gReqs.map((r) => r.claims)));
+
+  // Deactivating an account is global, so is its media: every org it is a
+  // member of, AND any room it is recorded in without a membership (how a
+  // platform operator acting in a customer's org appears). The second half is
+  // a fixture row in the other org's room, where solo holds no membership.
+  await q.prepare(`INSERT INTO bridge_participants (room_id, user_id, group_id, connected, joined_at, last_seen)
+    VALUES (?, ?, NULL, 1, ?, ?)`).run(oRoomB, solo.id, now(), now());
+  mark = lk.reqs.length;
+  const deact = await call(A3, 'PATCH', `/api/admin/users/${solo.id}`, { active: false });
+  chk('an admin deactivates an account of their own org', deact.status === 200, `got ${deact.status} ${JSON.stringify(deact.j)}`);
+  await until(() => rmFor(since(mark), solo.id).length >= 3);
+  chk('…RemoveParticipant for it in every open room it can reach — its org\'s, and the one it is recorded in',
+    JSON.stringify(roomsOf(rmFor(since(mark), solo.id))) === JSON.stringify([...openDefault, nm(otherOrgId, oRoomB)].sort()),
+    JSON.stringify(since(mark).map((r) => [r.method, r.body])));
+
+  // The webhook guard: an allowed member is mirrored and left alone; an
+  // outsider, or a deactivated account, holding a token is disconnected on arrival.
+  mark = lk.reqs.length;
+  const joinAs = (id, rid, orgId = DEFAULT_ORG_ID) => webhook({ event: 'participant_joined',
+    room: { name: nm(orgId, rid) }, participant: { identity: String(id) } });
+  await joinAs(member.id, room2);
+  await joinAs(outsider.id, room2);
+  await joinAs(solo.id, quietId);
+  await until(() => rmFor(since(mark), solo.id).length >= 1 && rmFor(since(mark), String(outsider.id)).length >= 1);
+  chk('a non-member arriving with a token is disconnected from that room',
+    rmFor(since(mark), String(outsider.id)).some((r) => r.body.room === nm(DEFAULT_ORG_ID, room2) && r.sigOk),
+    JSON.stringify(since(mark).map((r) => [r.method, r.body])));
+  chk('a deactivated account arriving with a token is disconnected',
+    rmFor(since(mark), solo.id).some((r) => r.body.room === nm(DEFAULT_ORG_ID, quietId)));
+  chk('…and neither is mirrored into presence',
+    !(await q.prepare('SELECT 1 FROM bridge_participants WHERE room_id IN (?, ?) AND user_id IN (?, ?)')
+      .get(room2, quietId, outsider.id, solo.id)));
+  chk('a member of the org is NOT disconnected, and is mirrored',
+    rmFor(since(mark), member.id).length === 0
+    && (await q.prepare('SELECT connected FROM bridge_participants WHERE room_id = ? AND user_id = ?').get(room2, member.id))?.connected === 1);
+
+  // Suspending an organization hangs up its rooms — and only its rooms.
+  if (hasConsole) {
+    mark = lk.reqs.length;
+    const susp = await call(R, 'PATCH', `/api/superadmin/orgs/${otherOrgId}`, { status: 'suspended' });
+    chk('a platform operator suspends the other org', susp.status === 200, `got ${susp.status} ${JSON.stringify(susp.j)}`);
+    await until(() => since(mark).some((r) => r.method === 'DeleteRoom' && r.body?.room === nm(otherOrgId, oRoomB)));
+    chk('…DeleteRoom for its open room, nothing for anybody else\'s',
+      since(mark).length === 1 && since(mark)[0].method === 'DeleteRoom' && since(mark)[0].body.room === nm(otherOrgId, oRoomB),
+      JSON.stringify(since(mark).map((r) => [r.method, r.body])));
+  } else {
+    await q.prepare("UPDATE organizations SET status = 'suspended' WHERE id = ?").run(otherOrgId);
+  }
+  // A platform operator may act in any org, suspended included (requireSession's
+  // rule); a member of the suspended org may not. Root first, guest as sentinel.
+  mark = lk.reqs.length;
+  await joinAs(root.id, oRoomB, otherOrgId);
+  await joinAs(guest.id, oRoomB, otherOrgId);
+  await until(() => rmFor(since(mark), guest.id).length >= 1);
+  chk('a member of a SUSPENDED org arriving with a token is disconnected',
+    rmFor(since(mark), guest.id).some((r) => r.body.room === nm(otherOrgId, oRoomB)));
+  chk('a platform operator is not (they may act in any org)', rmFor(since(mark), root.id).length === 0,
+    JSON.stringify(since(mark).map((r) => [r.method, r.body])));
+  await q.prepare("UPDATE organizations SET status = 'active' WHERE id = ?").run(otherOrgId);
+
+  // Deleting an organization: the names are read before the rows go.
+  if (hasConsole) {
+  const org3 = newId();
+  await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at)
+    VALUES (?, 'Third Org', 'third', 'enterprise', 'active', ?)`).run(org3, now());
+  const r3 = await mkBridge(org3, 'Third');
+  mark = lk.reqs.length;
+  const delOrg = await call(R, 'DELETE', `/api/superadmin/orgs/${org3}`);
+  chk('a platform operator deletes an org with an open bridge', delOrg.status === 200, `got ${delOrg.status} ${JSON.stringify(delOrg.j)}`);
+  chk('…DeleteRoom for that bridge, sent after the rows are gone',
+    !!await until(() => since(mark).find((r) => r.method === 'DeleteRoom' && r.body?.room === nm(org3, r3))));
+  } else {
+    console.log('!! e2e-bridge: the platform console (routes/superadmin.js) is absent — the org suspend/delete -> DeleteRoom checks did NOT run (5 checks)');
+  }
+
+  // A sidecar that fails: the close still answers 200 and still closes the
+  // row; the call is retried, then the failure is LOGGED — without the key.
+  media._setBackoff([20, 20]);
+  lk.status = 500;
+  mark = lk.reqs.length;
+  const errMark = errLines.length;
+  const c500 = await call(L3, 'POST', `/api/room/${room2}/close`);
+  chk('a LiveKit answering 500 does not fail the close', c500.status === 200 && c500.j?.ok === true,
+    `got ${c500.status} ${JSON.stringify(c500.j)}`);
+  chk('…the room is closed in the database regardless',
+    (await q.prepare('SELECT status FROM bridges WHERE id = ?').get(room2))?.status === 'closed');
+  const logged = await until(() => errLines.slice(errMark).find((l) => l.includes('DeleteRoom') && l.includes(nm(DEFAULT_ORG_ID, room2))));
+  chk('…the failure is logged, naming the call, the room and the reason',
+    !!logged && /HTTP 500/.test(logged), JSON.stringify(errLines.slice(errMark)));
+  chk('…after retrying: three attempts in all', since(mark).filter((r) => r.body?.room === nm(DEFAULT_ORG_ID, room2)).length === 3,
+    `${since(mark).length} attempts`);
+  chk('…and the log line carries no secret and no token',
+    !!logged && !logged.includes(LK_SECRET) && !/Bearer|eyJ/.test(logged), logged);
+  // 404 is Twirp's not_found — the room is already gone, which is the state
+  // asked for. Re-closing the (closed) room re-sends DeleteRoom by design.
+  lk.status = 404;
+  mark = lk.reqs.length;
+  const err404 = errLines.length;
+  await call(L3, 'POST', `/api/room/${room2}/close`);
+  await until(() => since(mark).length >= 1);
+  lk.status = 401;
+  const err2 = errLines.length;
+  mark = lk.reqs.length;
+  const c401 = await call(L3, 'POST', `/api/room/${quietId}/close`);
+  chk('a LiveKit refusing the credentials (401) does not fail the close either', c401.status === 200, `got ${c401.status}`);
+  const logged401 = await until(() => errLines.slice(err2).find((l) => l.includes(nm(DEFAULT_ORG_ID, quietId))));
+  chk('…is logged, and NOT retried — a wrong key does not get better',
+    !!logged401 && /HTTP 401/.test(logged401) && since(mark).length === 1, `${since(mark).length} attempts: ${logged401}`);
+  chk('a 404 (room already gone) is success: one attempt, nothing logged',
+    lk.reqs.filter((r) => r.status === 404).length === 1
+    && !errLines.slice(err404).some((l) => l.includes(nm(DEFAULT_ORG_ID, room2))), JSON.stringify(errLines.slice(err404)));
+  lk.status = 200;
+  media._setBackoff([1000, 5000, 30000]);
+
+  // The API is the signal host over HTTP: a wss:// fallback must become https://.
+  const savedInternal = config.livekit.internalUrl;
+  config.livekit.internalUrl = 'wss://rt.e2e.test/';
+  const derived = media._apiBase();
+  config.livekit.internalUrl = 'ws://livekit:7880';
+  const derivedPlain = media._apiBase();
+  config.livekit.internalUrl = savedInternal;
+  chk('the RoomService host is derived from a ws(s):// URL as http(s)://',
+    derived === 'https://rt.e2e.test' && derivedPlain === 'http://livekit:7880', `${derived} ${derivedPlain}`);
 
   // ── summary ───────────────────────────────────────────────────────────────
   report();

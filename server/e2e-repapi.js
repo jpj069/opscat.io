@@ -240,6 +240,9 @@ async function login(email) {
  * and no report at all. Retried on a fresh connection, never swallowed: a
  * server that is really gone still ends the harness.
  */
+// The org's lookup allowance answers 429 too, and THAT one is a claim: it is
+// told apart by its wording and handed back instead of being waited out.
+const LOOKUPS_SPENT = /too many lookups/;
 async function call(sess, method, p, body) {
   let resets = 0;
   for (let i = 0; i < 40; i++) {
@@ -263,7 +266,7 @@ async function call(sess, method, p, body) {
     // eslint-disable-next-line no-await-in-loop
     const j = await r.json().catch(() => null);
     // eslint-disable-next-line no-await-in-loop
-    if (r.status === 429) { await sleep(300); continue; }
+    if (r.status === 429 && !LOOKUPS_SPENT.test((j && j.error) || '')) { await sleep(300); continue; }
     return { status: r.status, j };
   }
   throw new Error(`${method} ${p} stayed rate-limited`);
@@ -736,6 +739,61 @@ async function main() {
   plans.setEnforce(true);
   chk('…and the ceiling is back once enforcement is on',
     (await create(tiny, { target: '198.51.100.76' })).status === 402);
+
+  // ── private targets ────────────────────────────────────────────────────────
+  // On no blocklist, and their PTR is answered by OUR resolver — `172.18.0.3`
+  // comes back as the name of a container in this stack. The refusal is asserted
+  // with its absence half: an answer of 400 over a row that was written anyway
+  // is a target the scheduler will look up in six hours.
+  const beforePrivate = await assetCount(ACME);
+  for (const t of ['10.0.0.5', '172.18.0.3', '127.0.0.1', '169.254.169.254', '::1', 'fd00::1']) {
+    const r = await create(lead, { target: t });
+    chk(`a private or reserved address is refused as a target (${t})`,
+      r.status === 400 && /private or reserved/.test(r.j?.error || ''), `${r.status} ${r.j?.error}`);
+  }
+  chk('…and none of them was written', (await assetCount(ACME)) === beforePrivate,
+    `${beforePrivate} -> ${await assetCount(ACME)}`);
+  const pb = await bulk(lead, { targets: ['192.168.1.9', '198.51.100.201'] });
+  chk('a bulk add skips the private address and keeps the public one',
+    pb.j?.added?.length === 1 && pb.j?.skipped?.length === 1
+      && pb.j.skipped[0].reason === 'private or reserved address', JSON.stringify(pb.j));
+  chk('…so exactly one row was written', (await assetCount(ACME)) === beforePrivate + 1);
+
+  // ── the lookup allowance ───────────────────────────────────────────────────
+  // The interval floor is one hour because the lists throttle a resolver that
+  // asks too often — and "run", the SPF discovery and a PATCH that resets the
+  // schedule each walked around it. One allowance per organization for all three.
+  require('./src/routes/reputation')._resetLookupLimiter();
+  rep.resetCanaryCache();
+  RESOLVER = stubResolver(canaries(rep.IP_ZONES));
+  const burstBefore = await runCount(runner);
+  // Sent together, not one after another: a run takes about a second against
+  // the stub resolver, so twelve in a row would earn two tokens back while they
+  // ran and the count would depend on how fast the machine is.
+  const burst = (await Promise.all(Array.from({ length: 12 },
+    () => call(lead, 'POST', `/api/reputation/assets/${runner}/run`)))).map((r) => r.status);
+  chk('"run now" is answered ten times and then refused',
+    burst.filter((x) => x === 200).length === 10 && burst.filter((x) => x === 429).length === 2, burst.join(','));
+  chk('…and a refused run looked nothing up', (await runCount(runner)) === burstBefore + 10,
+    `${burstBefore} -> ${await runCount(runner)}`);
+  const discLimited = await call(lead, 'POST', '/api/reputation/discover', { domain: 'acme.repapi.test' });
+  chk('the SPF discovery shares the allowance', discLimited.status === 429, String(discLimited.status));
+  let resets = 0;
+  const realReset = rep.resetSchedule;
+  rep.resetSchedule = (id) => { resets += 1; return realReset(id); };
+  const patchLimited = await call(lead, 'PATCH', `/api/reputation/assets/${runner}`, { intervalS: 7200 });
+  chk('a PATCH past the allowance is still saved',
+    patchLimited.status === 200 && (await assetRow(runner)).interval_s === 7200,
+    `${patchLimited.status} ${(await assetRow(runner)).interval_s}`);
+  chk('…but does not put the asset at the front of the schedule', resets === 0, String(resets));
+  RESOLVER = stubResolver(canaries(rep.IP_ZONES));
+  const tinyAsset = await idOf(TINY, '198.51.100.71');
+  chk('another organization is not affected',
+    (await call(tiny, 'POST', `/api/reputation/assets/${tinyAsset}/run`)).status === 200);
+  require('./src/routes/reputation')._resetLookupLimiter();
+  const patchOk = await call(lead, 'PATCH', `/api/reputation/assets/${runner}`, { intervalS: 3600 });
+  chk('within the allowance a PATCH does reset the schedule', patchOk.status === 200 && resets === 1, String(resets));
+  rep.resetSchedule = realReset;
 
   report();
 }

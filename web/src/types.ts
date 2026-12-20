@@ -20,6 +20,8 @@ export interface OrgAvatar {
 export interface OrgMembership {
   orgId: string; name: string; slug: string; plan: string; role: Role; onboardingDone: boolean;
   avatar?: OrgAvatar;
+  /** Created, not approved by the platform operator yet — listed, not enterable. */
+  pending?: boolean;
 }
 export interface OrgsResponse { activeOrgId: string; orgs: OrgMembership[]; }
 export interface AssignedRef { id: string; n: string; i: string; c: string; }
@@ -294,6 +296,9 @@ export interface UserRow {
   lastSeenAt: number | null;
   // invited but never activated — an unused, unexpired activation link is out there
   pending?: boolean;
+  // an existing account invited into this organization that has not accepted:
+  // NOT a member yet, so the row carries only the address and the offered role
+  invitation?: boolean;
 }
 export interface ApiKeyRow {
   id: number; name: string; prefix: string; scopes: string[]; active: boolean;
@@ -342,6 +347,8 @@ export interface PipelineStats {
 export interface ClassifierRule {
   pattern: string; flags?: string; name: string; severity: number; targetGroup?: number | null;
   enabled?: boolean;
+  /** ISO time the engine switched this rule to draft for running too long */
+  quarantined?: string;
 }
 // what a rule WOULD have done over the stored logs (POST .../dryrun)
 export interface DryRun {
@@ -354,7 +361,11 @@ export interface DryRun {
   // scout dry-run only: the regex the server generated from the template
   pattern?: string; captureGroup?: number | null; tooLong?: boolean;
 }
-export interface ClassifiersResponse { builtin: ClassifierRule[]; custom: ClassifierRule[]; }
+export interface ClassifiersResponse {
+  builtin: ClassifierRule[]; custom: ClassifierRule[];
+  /** set while the server has this org's custom rules switched off (rule budget) */
+  suspendedUntil?: number | null;
+}
 export interface ScoutTemplate {
   id: number; template: string; count: number; sample: string | null;
   /** longest literal run of the template — what to search the raw logs for */
@@ -383,6 +394,7 @@ export interface PlansResponse {
   edition: 'community' | 'cloud';
   plans: PlanInfo[];
   auth: { google: boolean; microsoft: boolean; github: boolean; signupsOpen: boolean;
+    signupApproval?: boolean;
     // this instance can send mail at all — no magic-link tab and no invitation without it
     mail: boolean };
 }
@@ -408,6 +420,8 @@ export interface BillingStatus {
 
 export interface Overview {
   orgs: number; activeOrgs: number; users: number; paidOrgs: number;
+  /** Signups waiting for a platform operator. Absent from an older server. */
+  pendingOrgs?: number;
   logs24h: number; events24h: number; byPlan: { plan: string; c: number }[]; mrrCents: number;
 }
 export interface SuperAdminOrg {
@@ -416,6 +430,30 @@ export interface SuperAdminOrg {
   trialEndsAt: number | string | null; stripeCustomerId: string | null;
   userCount: number; checkCount: number; logCount: number; createdAt: number;
   avatar?: Pick<OrgAvatar, 'name' | 'initials' | 'color' | 'url'>;
+  ownerEmail?: string | null;
+}
+// GET /api/superadmin/orgs/:id — everything the platform knows about one org.
+export interface SuperAdminOrgDetail {
+  org: {
+    id: string; name: string; displayName: string; slug: string; plan: string; status: string;
+    subscriptionStatus: string | null; stripeCustomerId: string | null; createdAt: number;
+    avatar?: Pick<OrgAvatar, 'name' | 'initials' | 'color' | 'url'>;
+  };
+  origin: { ts: number; action: string; detail: string | null; by: string | null } | null;
+  users: { id: string; email: string; name: string; role: string; isSuperAdmin: boolean; active: boolean;
+    provider: string; hasPassword: boolean; home: boolean; createdAt: number | null;
+    joinedAt: number | null; lastSeenAt: number | null }[];
+  usage: { users: number; checks: number; sensors: number; agents: number; apiKeys: number;
+    alertRules: number; logs: number; events: number };
+  plan: { key?: string; name?: string; limits?: Record<string, number | null> };
+  keys: { name: string; prefix: string; scopes: string; role: string; active: boolean;
+    createdAt: number | null; lastUsedAt: number | null }[];
+  agents: { name: string; hostname: string | null; platform: string | null; version: string | null;
+    active: boolean; createdAt: number | null; lastSeenAt: number | null }[];
+  checks: { type: string; target: string; intervalS: number; enabled: boolean }[];
+  sessions: { email: string; ip: string | null; userAgent: string | null; impersonated: boolean;
+    createdAt: number | null; lastUsedAt: number | null }[];
+  activity: { ts: number; action: string; detail: string | null; email: string | null }[];
 }
 export interface AuditRow {
   ts: number; org_id: string; action: string; detail: string;
@@ -527,8 +565,10 @@ export type ContactMethodKind = 'email' | 'ntfy' | 'telegram' | 'pushover' | 'sm
 export interface ContactMethod {
   id: number; kind: ContactMethodKind; address: string; label: string;
   verifiedAt: number | null; createdAt: number;
-  /** an sms/voice number that has not proven it belongs to its owner yet */
+  /** an sms/voice number not yet proven to THIS organisation (verification is per organisation) */
   needsVerification: boolean;
+  /** …but verified in another of the owner's organisations: "verify it here too" */
+  verifiedElsewhere: boolean;
   /** why this method will not be used — the same words the delivery log uses */
   blockedReason: string | null;
 }

@@ -3,7 +3,7 @@
 // (incl. Sentry), agent heartbeat/metrics, remote probe reports.
 const express = require('express');
 const q = require('../db/shim');
-const { now, sha256, clampInt, isStr, httpError } = require('../util');
+const { now, sha256, clampInt, isStr, httpError, RateLimiter } = require('../util');
 const inventory = require('../lib/inventory');
 const net = require('net');
 const { isPrivateAddress } = require('../lib/ssrf');
@@ -43,6 +43,19 @@ async function withinIngestPlan(orgId, res) {
   if (!vol.ok) {
     httpError(res, 429,
       `daily log ingest limit reached (${vol.used}/${vol.limit} lines today) — upgrade your plan for more`);
+    return false;
+  }
+  return true;
+}
+
+/* The same question for events that arrive as events. Returns true if allowed;
+ * otherwise sends a 429 and returns false — read it PARENTHESISED, like the one
+ * above. */
+async function withinEventPlan(orgId, res, n = 1) {
+  const vol = await plans.takeIngestEvents(orgId, n);
+  if (!vol.ok) {
+    httpError(res, 429,
+      `daily event ingest limit reached (${vol.limit} events a day on this plan) — upgrade your plan for more`);
     return false;
   }
   return true;
@@ -187,11 +200,18 @@ function tunnelAuthed(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+const tunnelGuessLimiter = new RateLimiter({ perMinute: 10, burst: 10 });
+
 function requireTunnelGateway(req, res, next) {
   // 404, not 403: an instance that runs no tunnel gateway should look like one
   // that has never heard of the feature.
   if (!config.tunnelGatewayKey) return httpError(res, 404, 'not found');
-  if (!tunnelAuthed(req)) return httpError(res, 401, 'unauthorized');
+  if (!tunnelAuthed(req)) {
+    // One key for the whole path, compared against every guess: the guesses
+    // are counted per address. A right key is never asked to wait.
+    if (!tunnelGuessLimiter.allow(sec.clientIp(req))) return httpError(res, 429, 'rate limit exceeded');
+    return httpError(res, 401, 'unauthorized');
+  }
   return next();
 }
 
@@ -235,14 +255,28 @@ route({
   }
   const e = await tunnelByIp.get(body.sourceIp);
   if (!e) throw new ApiProblem(404, 'no endpoint holds that inner address');
+  /* The address is resolved NOW, but the lines arrived earlier — possibly
+   * before a reconcile that gave the address to somebody else (the old
+   * endpoint deleted, its rest over, a new endpoint allocated, all while the
+   * batch sat in the gateway's queue through an outage). So the gateway says
+   * which endpoint held the address when the lines ARRIVED, and the batch is
+   * written only if that is still the one holding it. A mismatch is the same
+   * answer as "nobody holds it": the endpoint those lines belonged to is gone,
+   * and a deleted endpoint's credential is revoked on every other path too. */
+  if (body.endpointId !== undefined && body.endpointId !== null
+      && Number(body.endpointId) !== Number(e.id)) {
+    throw new ApiProblem(404, 'that inner address now belongs to a different endpoint');
+  }
   // Re-read every batch, never cached: `enabled` is what an operator flips to
   // silence a site, and it has to take effect on the next batch.
   if (!e.enabled) throw new ApiProblem(403, 'this endpoint is disabled');
+  if (!(await sec.orgUsableById(e.org_id))) throw new ApiProblem(403, 'organization not available');
   if (!(await withinIngestPlan(e.org_id, res))) return undefined;
   /* The device prefix is applied HERE rather than at the gateway, unlike every
-   * other syslog path — because the gateway does not know which endpoint a
-   * packet belongs to, and telling it would mean shipping it the very mapping
-   * this design keeps server-side. */
+   * other syslog path. The gateway knows which endpoint ID an address belongs
+   * to (the peer list carries it), but not the endpoint's configuration — and
+   * the prefix an operator just changed should apply to the next batch, which
+   * only a per-batch read here gives. */
   const pfx = e.device_prefix || '';
   const logs = pfx
     ? entries.map((x) => Object.assign({}, x, { device: pfx + String(x.device || 'unknown') }))
@@ -258,8 +292,9 @@ route({
   tags: ['Ingest'], auth: 'apiKey',
   middleware: [sec.requireApiKey('ingest')],
   body: S.IngestEventBody,
-  responses: { 200: S.IngestResult, 400: S.ErrorResponse },
-}, async ({ body, req }) => {
+  responses: { 200: S.IngestResult, 400: S.ErrorResponse, 429: S.ErrorResponse },
+}, async ({ body, req, res }) => {
+  if (!(await withinEventPlan(req.orgId, res))) return undefined;  // 429 already sent
   const { name, device, target, description, severity, ip, ts } = body;
   // The schema already guarantees both are strings <= 100; clampInt still owns
   // severity because it accepts anything and this surface must stay lenient.
@@ -278,8 +313,9 @@ route({
   tags: ['Ingest'], auth: 'apiKey',
   middleware: [sec.requireApiKey('ingest')],
   body: S.IngestWebhookBody,
-  responses: { 200: S.OkResponse, 400: S.ErrorResponse },
-}, async ({ body, req }) => {
+  responses: { 200: S.OkResponse, 400: S.ErrorResponse, 429: S.ErrorResponse },
+}, async ({ body, req, res }) => {
+  if (!(await withinEventPlan(req.orgId, res))) return undefined;  // 429 already sent
   const b = body;
   const device = isStr(b.device, 100) ? b.device : (isStr(b.host, 100) ? b.host : 'webhook');
   const name = isStr(b.name, 100) ? b.name : (isStr(b.alertname, 100) ? b.alertname : 'webhook_event');
@@ -305,8 +341,9 @@ route({
   tags: ['Ingest'], auth: 'apiKey',
   middleware: [sec.requireApiKey('ingest')],
   body: S.SentryBody,
-  responses: { 200: S.OkResponse, 400: S.ErrorResponse },
-}, async ({ req }) => {
+  responses: { 200: S.OkResponse, 400: S.ErrorResponse, 429: S.ErrorResponse },
+}, async ({ req, res }) => {
+  if (!(await withinEventPlan(req.orgId, res))) return undefined;  // 429 already sent
   const b = req.body || {};
   const issue = b.data?.issue;
   const errorEv = b.data?.error;
@@ -403,6 +440,10 @@ route({
         spans++;
         // STATUS_CODE_ERROR = 2
         if (span.status && Number(span.status.code) === 2 && errors < 100) {
+          // Past the allowance the remaining error spans are counted as seen
+          // and not stored — an exporter must not be told to retry the batch.
+          // eslint-disable-next-line no-await-in-loop
+          if (!(await plans.takeIngestEvents(req.orgId, 1)).ok) continue;
           errors++;
           await pipeline.ingestEvent({
             name: 'otel_span_error',
@@ -440,6 +481,10 @@ async function requireAgentToken(req, res, next) {
   if (!token) return httpError(res, 401, 'missing agent token');
   const agent = await q.prepare('SELECT * FROM agents WHERE token_hash = ? AND active = 1').get(sha256(token));
   if (!agent) return httpError(res, 401, 'invalid agent token');
+  // Per credential, like an API key: an agent token had no limiter at all, and
+  // every one of its routes writes.
+  if (!sec.ingestLimiter.allow(`a${agent.id}`)) return httpError(res, 429, 'rate limit exceeded');
+  if (!(await sec.orgUsableById(agent.org_id))) return httpError(res, 403, 'organization not available');
   req.agent = agent;
   next();
 }
@@ -920,6 +965,12 @@ async function requireProbeKey(req, res, next) {
   const loc = await q.prepare('SELECT * FROM synthetic_locations WHERE probe_key_hash = ? AND active = 1')
     .get(sha256(key));
   if (!loc) return httpError(res, 401, 'invalid probe key');
+  if (!sec.ingestLimiter.allow(`p${loc.id}`)) return httpError(res, 429, 'rate limit exceeded');
+  // A managed location has no organization (org_id NULL) and serves everybody
+  // who booked it; a customer's own location stops with its organization.
+  if (loc.org_id && !(await sec.orgUsableById(loc.org_id))) {
+    return httpError(res, 403, 'organization not available');
+  }
   req.probeLocation = loc;
   next();
 }
@@ -933,6 +984,8 @@ async function requireProbeKey(req, res, next) {
 // see: `!booked` on a pending query is false and `assigned.some(...)` on one
 // throws — so the awaits here are the cross-org guard on the report path, the
 // counterpart to the work-list filter's hoisted query.
+const MANAGED_PRIVATE_REFUSED = 'target is a private address — not allowed on a managed sensor';
+
 async function checkAllowedOnLocation(check, loc) {
   if (loc.kind === 'managed') {
     const booked = await q.prepare('SELECT 1 FROM org_location_access WHERE org_id = ? AND location_id = ?')
@@ -973,6 +1026,11 @@ route({
     await q.prepare('UPDATE sensor_nodes SET agent_version = ? WHERE id = ?').run(reported, loc.node_id);
   }
   if (bundledAgentVersion) res.setHeader('X-OpsCat-Agent-Latest', bundledAgentVersion);
+  // A MANAGED node is ours and shared by every tenant who booked it, so it may
+  // probe the public internet only. Said on every pull, not just baked into
+  // cloud-init, so nodes provisioned before the rule existed get it the moment
+  // they run an agent that reads it (0.8.0+). The agent keeps it once seen.
+  if (loc.kind === 'managed') res.setHeader('X-OpsCat-Probe-Scope', 'public-only');
   // The source address is recorded here rather than at provisioning time
   // because it is the only place that knows the truth for EVERY kind of probe:
   // a self-hosted agent has no cloud API to ask, and an auto-provisioned node's
@@ -1021,13 +1079,30 @@ route({
       if (r.location_id === loc.id) assigned.add(r.check_id);
     }
   }
-  return (rows
-    // a check with no location rows runs everywhere; one with rows runs only
-    // where it was assigned — the same rule, expressed without a query inside it.
-    // The predicate is SYNCHRONOUS and must stay that way: an async one returns
-    // a Promise, a Promise is truthy, and every check of every booking org would
-    // be handed to this probe.
-    .filter((c) => !restricted.has(c.id) || assigned.has(c.id))
+  // a check with no location rows runs everywhere; one with rows runs only
+  // where it was assigned — the same rule, expressed without a query inside it.
+  // The predicate is SYNCHRONOUS and must stay that way: an async one returns
+  // a Promise, a Promise is truthy, and every check of every booking org would
+  // be handed to this probe.
+  const runnable = rows.filter((c) => !restricted.has(c.id) || assigned.has(c.id));
+  // A managed node is never HANDED a literal private target. The route refuses
+  // that pin, but a row can predate the rule, arrive through a path that writes
+  // no location rows (the empty set means "everywhere"), or be written by hand —
+  // and an agent older than 0.8.0 would simply probe it. Left out AND recorded
+  // as a failure once per interval, so the tenant sees why the location is red
+  // instead of a location that silently never reports. Sync predicate, as above.
+  const withheld = loc.kind === 'managed'
+    ? runnable.filter((c) => synthEngine.privateTargetLiteral(c.type, c.target)) : [];
+  for (const c of withheld) {
+    const last = await q.prepare(`SELECT ts FROM synthetic_results WHERE check_id = ? AND location_id = ?
+      ORDER BY ts DESC LIMIT 1`).get(c.id, loc.id);
+    if (!last || now() - Number(last.ts) >= c.interval_s * 1000) {
+      await synthEngine.recordResult(c.id, loc.id,
+        { ok: false, latency: null, meta: { error: MANAGED_PRIVATE_REFUSED } });
+    }
+  }
+  return (runnable
+    .filter((c) => !withheld.includes(c))
     // The UA is RESOLVED here rather than sent as three fields: the sensor has no
     // access to org settings, and a probe deciding its own identity is how the
     // two paths drift into sending different headers for the same check.
@@ -1075,8 +1150,13 @@ route({
   for (const r of results) {
     const checkId = clampInt(r.checkId, 1, 1e9, 0);
     if (!checkId) continue;
-    const chk = await q.prepare('SELECT id, org_id, type FROM synthetic_checks WHERE id = ?').get(checkId);
+    const chk = await q.prepare('SELECT id, org_id, type, target FROM synthetic_checks WHERE id = ?').get(checkId);
     if (!chk || !(await checkAllowedOnLocation(chk, req.probeLocation))) continue;
+    // The RESULT is the channel a probe of our own network would leave through
+    // (a status from the metadata service, a latency to the VPC's gateway). An
+    // agent older than 0.8.0 still holding a cached list may have run it; what
+    // it found is not recorded. The work list stopped handing it out already.
+    if (req.probeLocation.kind === 'managed' && synthEngine.privateTargetLiteral(chk.type, chk.target)) continue;
     await synthEngine.recordResult(checkId, req.probeLocation.id, {
       ok: !!r.ok, latency: Number.isFinite(r.latencyMs) ? r.latencyMs : null,
       meta: r.meta && typeof r.meta === 'object' ? r.meta : null,

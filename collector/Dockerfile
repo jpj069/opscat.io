@@ -19,10 +19,11 @@ COPY collector/tunnel-entrypoint.sh /usr/local/bin/opscat-tunnel
 # One image, three roles — collector, managed gateway, tunnel gateway — because
 # it is one program (see the file header). The tunnel role is the only one that
 # needs anything from the OS, and a customer's collector should not be carrying
-# it: `--build-arg WITH_WIREGUARD=1` adds ~2 MB and is set only by the compose
+# it: `--build-arg WITH_WIREGUARD=1` adds a few MB and is set only by the compose
 # service that terminates tunnels.
 ARG WITH_WIREGUARD=0
-RUN if [ "$WITH_WIREGUARD" = "1" ]; then apk add --no-cache wireguard-tools iproute2; fi
+# nftables: the tunnel interface's own firewall (see tunnel-entrypoint.sh).
+RUN if [ "$WITH_WIREGUARD" = "1" ]; then apk add --no-cache wireguard-tools iproute2 nftables; fi
 
 # 514 is below 1024, which a non-root process may not bind — but in a container
 # the daemon publishes the host port and the process can listen high, so the

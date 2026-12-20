@@ -62,6 +62,11 @@ const q = {
   // both clicks would otherwise pass the `row.confirmed_at` check.
   confirm: store.prepare('UPDATE status_subscribers SET confirmed_at = ? WHERE id = ? AND confirmed_at IS NULL'),
   del: store.prepare('DELETE FROM status_subscribers WHERE id = ?'),
+  // A pending row whose confirm link has expired is nobody's subscription. It
+  // used to stay forever and count against MAX_PER_ORG, so a few thousand
+  // invented addresses typed into the public form closed sign-up for good.
+  purgeExpired: store.prepare(`DELETE FROM status_subscribers
+    WHERE org_id = ? AND confirmed_at IS NULL AND created_at < ?`),
   confirmedOf: store.prepare(`SELECT * FROM status_subscribers
     WHERE page_id = ? AND confirmed_at IS NOT NULL`),
   org: store.prepare('SELECT * FROM organizations WHERE id = ?'),
@@ -93,8 +98,28 @@ async function pageForToken(token) {
   const row = await q.byToken.get(sha256(token));
   return row ? pages.pageById(row.page_id) : null;
 }
-async function pageForRowId(id) {
-  const row = await q.byId.get(Number(id));
+// The pending, unexpired row behind a confirm link — what decides whether the
+// link shows a button at all. Reads only; `confirm()` is the one writer.
+async function pageForPendingToken(token) {
+  if (typeof token !== 'string' || token.length < 20) return null;
+  const row = await q.byToken.get(sha256(token));
+  if (!row || row.confirmed_at || now() - row.created_at > CONFIRM_TTL_MS) return null;
+  return pages.pageById(row.page_id);
+}
+// The MAC of a per-mail unsubscribe link. One function for the link that is
+// written into a mail and both places that read one back.
+const unsubMac = (rowId) => crypto.createHmac('sha256', config.secret).update(`unsub:${rowId}`).digest('base64url');
+function validUnsubSig(id, sig) {
+  const rowId = Number(id);
+  if (!Number.isInteger(rowId) || typeof sig !== 'string') return null;
+  const mac = unsubMac(rowId);
+  if (sig.length !== mac.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac))) return null;
+  return rowId;
+}
+async function pageForRowId(id, sig) {
+  const rowId = validUnsubSig(id, sig);
+  if (rowId === null) return null;
+  const row = await q.byId.get(rowId);
   return row ? pages.pageById(row.page_id) : null;
 }
 const confirmUrl = (token) => `${config.baseUrl}/status/confirm?token=${token}`;
@@ -108,8 +133,21 @@ function fromAddress() {
   const { getSetting } = require('../db');
   return getSetting('alert_email_from', 'OpsCat Alerts <alerts@opscat.io>');
 }
+// Status mail counts against the organization's daily allowance like alert mail
+// does (lib/org-mail.js): the confirm mail goes to an address a stranger typed
+// into a public form, and a notification goes to every subscriber at once.
+async function withinAllowance(orgId, n = 1) {
+  const orgMail = require('./org-mail');
+  const budget = await orgMail.take(orgId, n);
+  if (!budget.ok && budget.first) {
+    require('../security').audit(null, 'mail_allowance_reached',
+      `${budget.used} of ${budget.limit} recipients today (status page)`, orgId);
+  }
+  return budget.ok;
+}
 
 async function sendConfirmMail(page, email, token) {
+  if (!(await withinAllowance(page.org_id))) return;
   await mailer.sendMail({
     from: fromAddress(), to: email,
     subject: `Confirm your ${page.name} status updates`,
@@ -171,6 +209,7 @@ async function subscribe(page, rawEmail) {
       console.error('[subscribers] confirm mail:', e.message));
     return { ok: true };
   }
+  await q.purgeExpired.run(orgId, t - CONFIRM_TTL_MS);
   if ((await q.count.get(orgId)).c >= MAX_PER_ORG) return { ok: true };
   if (!(await subscriberSlotFree(orgId))) return { ok: true }; // plan full — same uniform answer
   const token = crypto.randomBytes(32).toString('base64url');
@@ -229,10 +268,15 @@ async function notifyIncident(incident, kind, message) {
     const subject = `[${page.name} status] ${label} ${verb}: ${incident.title}`;
     const url = await statusUrl(page);
     for (const s of subs) {
+      // eslint-disable-next-line no-await-in-loop
+      if (!(await withinAllowance(page.org_id))) {
+        console.error(`[subscribers] ${page.name}: daily e-mail allowance reached, remaining subscribers not notified`);
+        break;
+      }
       // the clear token left the process with the confirm mail (only its hash is
       // stored), so notification mails address unsubscribe by row id + keyed MAC
       // — stateless, and deleting the row revokes it
-      const mac = crypto.createHmac('sha256', config.secret).update(`unsub:${s.id}`).digest('base64url');
+      const mac = unsubMac(s.id);
       const unsub = `${config.baseUrl}/status/unsubscribe?id=${s.id}&sig=${mac}`;
       const html = await brandedMail(page, {
         body: `<p><strong>${label}</strong> — ${escapeHtml(incident.title)}</p>
@@ -252,10 +296,8 @@ const published = (page) => page.published === 1;
 
 // the MAC-addressed unsubscribe used in notification mails
 async function unsubscribeById(id, sig) {
-  const rowId = Number(id);
-  if (!Number.isInteger(rowId) || typeof sig !== 'string') return null;
-  const mac = crypto.createHmac('sha256', config.secret).update(`unsub:${rowId}`).digest('base64url');
-  if (sig.length !== mac.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac))) return null;
+  const rowId = validUnsubSig(id, sig);
+  if (rowId === null) return null;
   const row = await q.byId.get(rowId);
   if (!row) return null;
   await q.del.run(row.id);
@@ -283,5 +325,5 @@ async function adminDelete(orgId, id) {
 
 module.exports = {
   available, availableForOrg, enabled, subscribe, confirm, unsubscribe, unsubscribeById,
-  notifyIncident, adminList, adminDelete, statusUrl, pageForToken, pageForRowId,
+  notifyIncident, adminList, adminDelete, statusUrl, pageForToken, pageForRowId, pageForPendingToken,
 };

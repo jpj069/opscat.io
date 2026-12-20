@@ -148,12 +148,25 @@ async function main() {
     limited.j && limited.j.ok === true && !(await row('late@e2e.test')));
 
   // ── confirm: single-use, then a real subscriber ───────────────────────────
-  const c1 = await page(confirmPath);
-  chk('the confirm link answers a confirmation page',
+  // Two-step: a mail scanner GETs every link in a message, so a GET that
+  // confirmed would let a stranger subscribe somebody else's address and have
+  // that person's own mail gateway complete it.
+  const postConfirm = (path) => page('/status/confirm', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `token=${encodeURIComponent(String(path).split('token=')[1])}`,
+  });
+  const c0 = await page(confirmPath);
+  chk('the confirm link shows a page with a button',
+    c0.status === 200 && /Confirm subscription/.test(c0.text), c0.text.slice(0, 120));
+  chk('…and opening it confirms nothing', (await row('alice@e2e.test')).confirmed_at === null);
+  const c1 = await postConfirm(confirmPath);
+  chk('pressing the button answers a confirmation page',
     c1.status === 200 && /confirmed/i.test(c1.text), c1.text.slice(0, 120));
   chk('the row is now confirmed', !!(await row('alice@e2e.test')).confirmed_at);
-  const c2 = await page(confirmPath);
+  const c2 = await postConfirm(confirmPath);
   chk('a second use of the confirm link is refused', /invalid|expired/i.test(c2.text));
+  const c3 = await page(confirmPath);
+  chk('…and the link no longer offers a button', /invalid|expired/i.test(c3.text) && !/Confirm subscription/.test(c3.text));
   const cBad = await page('/status/confirm?token=definitely-not-a-token-1234');
   chk('an unknown token is refused generically', /invalid|expired/i.test(cBad.text));
 
@@ -164,7 +177,7 @@ async function main() {
   // rather than assuming it landed before subscribe() resolved
   await until(() => mailsTo('bob@e2e.test').length === 1);
   const bobConfirm = linkIn(mailsTo('bob@e2e.test')[0], '/status/confirm\\?token=');
-  await page(bobConfirm);
+  await postConfirm(bobConfirm);
   await subs.subscribe(await defaultPage(), 'pending@e2e.test'); // stays unconfirmed on purpose
   // …same reason: let its confirm mail land before MAILS is cleared below,
   // or it arrives inside the "an unpublished incident mails nobody" window
@@ -318,9 +331,55 @@ async function main() {
   chk('…names the page it belongs to', confirmPage.text.includes('Acme'));
   chk('…and is noindex (it is a one-visitor page)', confirmPage.text.includes('content="noindex"'));
 
+  // The per-mail link is `id` + MAC, and `id` is a small integer. Looking the
+  // page up for any number somebody counts through would say which pages have
+  // subscribers — a private page included — in that page's own colours.
+  const brandedId = (await row('branded@e2e.test')).id;
+  const realSig = require('crypto').createHmac('sha256', require('./src/config').secret)
+    .update(`unsub:${brandedId}`).digest('base64url');
+  const signedForm = await page(`/status/unsubscribe?id=${brandedId}&sig=${realSig}`);
+  chk('an unsubscribe form reached through a real link renders in the page palette',
+    signedForm.status === 200 && signedForm.text.includes('#0aa36f'), signedForm.text.slice(0, 80));
+  const guessedForm = await page(`/status/unsubscribe?id=${brandedId}&sig=${'A'.repeat(realSig.length)}`);
+  chk('…and for a guessed row id it renders neutrally: no page is looked up without the MAC',
+    guessedForm.status === 200 && !guessedForm.text.includes('#0aa36f') && !guessedForm.text.includes('Acme'));
+  const emptyForm = await page('/status/unsubscribe');
+  chk('…a link with nothing in it is a page, not a 500', emptyForm.status === 200, String(emptyForm.status));
+
   const unsubForm = await page('/status/unsubscribe?token=deadbeefdeadbeefdeadbeef');
   chk('an unsubscribe form for an unknown token still renders, neutrally',
     unsubForm.status === 200 && !unsubForm.text.includes('#0aa36f'));
+
+  // ── the daily mail allowance covers the status page's mail too ────────────
+  // A confirm mail goes to an address a stranger typed into a public form, and
+  // a notification to every subscriber at once. The allowance is a cloud rule
+  // (lib/org-mail.js), so the edition is turned for these calls only.
+  const orgMail = require('./src/lib/org-mail');
+  const edition = require('./src/edition');
+  const plansMod = require('./src/plans');
+  const realIsCloud = edition.isCloud;
+  const dp = await defaultPage();
+  const dOrg = await q.prepare('SELECT plan FROM organizations WHERE id = ?').get(DEFAULT_ORG_ID);
+  await q.prepare(`INSERT INTO status_subscribers (org_id, page_id, email, token_hash, confirmed_at, created_at)
+    VALUES (?, ?, 'quota-confirmed@e2e.test', 'x-quota', ?, ?) ON CONFLICT DO NOTHING`).run(DEFAULT_ORG_ID, dp.id, now(), now());
+  const anyInc = await q.prepare('SELECT * FROM incidents WHERE org_id = ? AND published = 1 ORDER BY id DESC LIMIT 1').get(DEFAULT_ORG_ID);
+  edition.isCloud = () => true;
+  try {
+    orgMail._reset();
+    await orgMail.take(DEFAULT_ORG_ID, plansMod.limitFor(dOrg.plan, 'mailsPerDay')); // today's allowance is spent
+    MAILS.length = 0;
+    const spent = await subs.subscribe(dp, 'quota@e2e.test');
+    if (anyInc) await subs.notifyIncident(anyInc, 'update', 'still looking');
+    await new Promise((res) => setTimeout(res, 150)); // the confirm mail is fire-and-forget
+    chk('with the day\'s allowance spent a subscribe still answers uniformly and mails nothing',
+      spent.ok === true && mailsTo('quota@e2e.test').length === 0, JSON.stringify(MAILS.map((m) => m.to)));
+    chk('…and an incident update mails no subscriber either',
+      !!anyInc && mailsTo('quota-confirmed@e2e.test').length === 0, `${!!anyInc} ${MAILS.length}`);
+    orgMail._reset();
+    if (anyInc) await subs.notifyIncident(anyInc, 'update', 'found it');
+    chk('fixture: with allowance left the same update does reach the subscriber',
+      mailsTo('quota-confirmed@e2e.test').length === 1, `${MAILS.length}`);
+  } finally { edition.isCloud = realIsCloud; orgMail._reset(); }
 
   // ── wrap up ───────────────────────────────────────────────────────────────
   report();

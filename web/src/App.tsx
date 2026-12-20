@@ -217,12 +217,17 @@ const OAUTH_ERRORS: Record<string, string> = {
   email: 'We could not verify the e-mail address of that account.',
   disabled: 'Your account is disabled — contact your administrator.',
   nosignup: 'Sign-ups are currently closed for this instance.',
+  pending: 'Your account is still waiting for approval. You will get an e-mail as soon as it is ready.',
+};
+// Not errors: the request went through, there is just nothing to sign in to yet.
+const LOGIN_NOTICES: Record<string, string> = {
+  pending: 'Thanks — your request has been received. You will get an e-mail as soon as your account is approved.',
 };
 
 type AuthFlags = { google: boolean; microsoft: boolean; github: boolean; signupsOpen: boolean;
-  mail: boolean };
+  signupApproval: boolean; mail: boolean };
 const NO_AUTH: AuthFlags = { google: false, microsoft: false, github: false, signupsOpen: false,
-  mail: false };
+  signupApproval: false, mail: false };
 const OAUTH_PROVIDERS: { key: 'google' | 'microsoft' | 'github'; label: string;
   Icon: React.ComponentType<{ size?: number }> }[] = [
   { key: 'google', label: 'Continue with Google', Icon: GoogleIcon },
@@ -254,6 +259,7 @@ function Login() {
     const params = new URLSearchParams(location.search);
     const token = params.get('token');
     const oauthErr = params.get('error');
+    const notice = params.get('notice');
     if (token) {
       history.replaceState(null, '', '/app/login');
       api.post<{ user: User; csrf: string; invited?: boolean }>('/api/auth/magic-login', { token })
@@ -269,6 +275,9 @@ function Login() {
     } else if (oauthErr) {
       history.replaceState(null, '', '/app/login');
       setErr(OAUTH_ERRORS[oauthErr] || 'Sign-in failed. Please try again.');
+    } else if (notice && LOGIN_NOTICES[notice]) {
+      history.replaceState(null, '', '/app/login');
+      setMsg(LOGIN_NOTICES[notice]);
     }
   }, []);
 
@@ -280,7 +289,8 @@ function Login() {
     ...(auth.mail ? ['magic' as LoginMode] : []),
     ...(auth.signupsOpen ? ['signup' as LoginMode] : []),
   ];
-  const tabLabel = (m: LoginMode) => m === 'password' ? 'Password' : m === 'magic' ? 'Magic Link' : 'Sign up';
+  const tabLabel = (m: LoginMode) => m === 'password' ? 'Password' : m === 'magic' ? 'Magic Link'
+    : auth.signupApproval ? 'Request access' : 'Sign up';
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -290,10 +300,16 @@ function Login() {
         const r = await api.post<{ user: User; csrf: string }>('/api/auth/login', { email, password });
         app.setUser(r.user, r.csrf);
       } else if (mode === 'signup') {
-        const body: Record<string, string> = { email, name, password };
+        // No password and no session: the server answers the same for every
+        // address, and the way in arrives by mail — after approval where the
+        // instance asks for one, straight away where it does not.
+        const body: Record<string, string> = { email, name };
         if (orgName.trim()) body.orgName = orgName.trim();
-        const r = await api.post<{ user: User; csrf: string }>('/api/auth/signup', body);
-        app.setUser(r.user, r.csrf);
+        const r = await api.post<{ ok: boolean; pending?: boolean }>('/api/auth/signup', body);
+        setMsg(r.pending
+          ? LOGIN_NOTICES.pending
+          : 'Thanks — check your inbox for a link to activate your account.');
+        setName(''); setOrgName('');
       } else {
         await api.post('/api/auth/magic-link', { email });
         setMsg('If this address has an account, a sign-in link is on its way.');
@@ -328,9 +344,9 @@ function Login() {
           <Input type="email" required value={email} onChange={(e) => setEmail(e.target.value)}
             placeholder="you@company.com" autoFocus />
         </Field>
-        {(mode === 'password' || mode === 'signup') && (
-          <Field label={mode === 'signup' ? 'Password (min. 12 characters)' : 'Password'}>
-            <Input type="password" required minLength={mode === 'signup' ? 12 : undefined}
+        {mode === 'password' && (
+          <Field label="Password">
+            <Input type="password" required
               value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••••••" />
           </Field>
         )}
@@ -339,10 +355,17 @@ function Login() {
             <Input value={orgName} onChange={(e) => setOrgName(e.target.value)} placeholder="Acme Inc." />
           </Field>
         )}
+        {mode === 'signup' && auth.signupApproval && (
+          <div className="text-xs text-text2" style={{ marginBottom: 10 }}>
+            New accounts are reviewed before they are activated. You will get an e-mail with
+            a sign-in link once yours is approved.
+          </div>
+        )}
         {err && <div className="text-sm" style={{ color: SEV.critical, marginBottom: 8 }}>{err}</div>}
         {msg && <div className="text-sm" style={{ color: SEV.green, marginBottom: 8 }}>{msg}</div>}
         <Button variant="primary" block disabled={busy}>
-          {busy ? '…' : mode === 'password' ? 'Sign in' : mode === 'signup' ? 'Create account' : 'Send sign-in link'}
+          {busy ? '…' : mode === 'password' ? 'Sign in' : mode === 'signup'
+            ? (auth.signupApproval ? 'Request access' : 'Create account') : 'Send sign-in link'}
         </Button>
         {(auth.google || auth.microsoft || auth.github) && (
           <>

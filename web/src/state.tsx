@@ -18,7 +18,9 @@ export interface AppState {
   orgs: OrgMembership[];
   activeOrgId: string | null;
   switchOrg: (orgId: string) => Promise<void>;
-  createOrg: (orgName: string) => Promise<string>;
+  /** Resolves `pending: true` when the new org waits for a platform operator —
+   *  the session then stays in the current one. */
+  createOrg: (orgName: string) => Promise<{ orgId: string; pending: boolean }>;
   reloadOrgs: () => Promise<void>;
   edition: string | null;
   // this instance can send mail — invitations go out as a link, not a password
@@ -108,10 +110,17 @@ function idFromSearch(key: string): number | null {
  * there is a trap: Back returns to "nothing selected", the page immediately selects
  * again, and the button looks broken. There was no state worth keeping to go back to.
  */
-function writeOverlayParam(key: string, id: number | null, replace = false) {
+function writeOverlayParam(key: string, id: number | string | null, replace = false) {
   const url = new URL(location.href);
   const ours = history.state?.overlay === key;
   if (id === null) {
+    // Closing what is not open touches nothing. The shell's Escape handler closes
+    // the event slide-over unconditionally; without this guard that call replaced
+    // the current entry's STATE with null, so whichever overlay really was open
+    // (another key) no longer recognised its own entry and closed by replacing
+    // instead of stepping back — every open/Escape/open round stacked an entry.
+    // Found by measuring history.length, not by reading: the URL looked right.
+    if (!url.searchParams.has(key)) return;
     if (ours && !replace) { history.back(); return; }
     url.searchParams.delete(key);
     history.replaceState(null, '', url.pathname + url.search);
@@ -138,6 +147,37 @@ export function useOverlayParam(key: string):
     return () => window.removeEventListener('popstate', onPop);
   }, [key]);
   const set = React.useCallback((v: number | null, replace = false) => {
+    setId(v);
+    writeOverlayParam(key, v, replace);
+  }, [key]);
+  return [id, set];
+}
+
+/**
+ * The same overlay, for a record whose id is a UUID — organizations and users
+ * (CLAUDE.md § Identity keys). `useOverlayParam` reads its parameter with
+ * `Number()`, and a uuid parses to NaN, i.e. to "nothing is open": the flyout
+ * would open on click and be gone after a reload, with a perfectly good id still
+ * sitting in the address bar.
+ *
+ * Only the READ differs. The history shape is `writeOverlayParam`, the one place
+ * it lives. Anything that is not a uuid is treated as absent rather than passed
+ * on — the value goes straight into an API path.
+ */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function uuidFromSearch(key: string): string | null {
+  const raw = new URLSearchParams(location.search).get(key);
+  return raw && UUID_RE.test(raw) ? raw.toLowerCase() : null;
+}
+export function useOverlayUuid(key: string):
+  [string | null, (id: string | null, replace?: boolean) => void] {
+  const [id, setId] = useState<string | null>(() => uuidFromSearch(key));
+  useEffect(() => {
+    const onPop = () => setId(uuidFromSearch(key));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [key]);
+  const set = React.useCallback((v: string | null, replace = false) => {
     setId(v);
     writeOverlayParam(key, v, replace);
   }, [key]);
@@ -339,11 +379,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // self-service: create a new org and land in it (server switches the session)
   const createOrg = async (orgName: string) => {
-    const r = await api.post<{ orgId: string }>('/api/orgs', { orgName });
+    const r = await api.post<{ orgId: string; pending?: boolean }>('/api/orgs', { orgName });
     await reloadOrgs();
+    // A pending org cannot be entered: the server left the session where it was,
+    // and pretending otherwise here would show one org and load another.
+    if (r.pending) return { orgId: r.orgId, pending: true };
     setActiveOrgId(r.orgId);
     setUserState((u) => (u ? { ...u, role: 'admin' } : u));
-    return r.orgId;
+    return { orgId: r.orgId, pending: false };
   };
 
   // load the caller's organizations once per login (clears them on logout)

@@ -99,7 +99,22 @@ function resolveOrg(principal, named) {
 // The org-scoped pair, registered once per organization the connection covers.
 // `suffix` names which one in the title — with several orgs, three resources all
 // called "Public status page" are indistinguishable in a client's list.
-function registerOrgResources(server, principal, suffix) {
+function registerOrgResources(server, principal, suffix, ref) {
+  /* A resource is registered ONCE, when the session initializes, for the
+   * organizations the connection covered at that moment — and a session lives
+   * for hours. Tools re-read the live principal on every call; these two did
+   * not, so a member removed from an organization kept reading its open
+   * incidents through a session that was already open. Asked on every read. */
+  const stillCovered = () => {
+    const live = ref.current;
+    if (!live || !live.scopes || !live.scopes.has('read')) {
+      throw new Error('This connection may not read.');
+    }
+    const orgs = live.orgs && live.orgs.length ? live.orgs : [{ id: live.orgId }];
+    if (!orgs.some((o) => String(o.id) === String(principal.orgId))) {
+      throw new Error('This connection no longer covers that organization.');
+    }
+  };
   server.registerResource(
     `status-page${suffix ? `-${principal.orgId}` : ''}`,
     `opscat://org/${principal.orgId}/status`,
@@ -109,6 +124,7 @@ function registerOrgResources(server, principal, suffix) {
       mimeType: 'application/json',
     },
     async (uri) => {
+      stillCovered();
       // Reuse the exact payload the public page renders, so the agent and the
       // public see the same thing. Since schema v18 that payload is per PAGE,
       // and the org's default page is the one this resource has always meant.
@@ -137,6 +153,7 @@ function registerOrgResources(server, principal, suffix) {
       mimeType: 'application/json',
     },
     async (uri) => {
+      stillCovered();
       const rows = await q.prepare(`SELECT * FROM incidents WHERE org_id = ? AND resolved_at IS NULL
         ORDER BY started_at DESC LIMIT 25`).all(principal.orgId);
       const incidents = await Promise.all(rows.map(async (i) => ({
@@ -235,6 +252,13 @@ function createMcpServer(principalRef) {
         // makes a revoked membership take effect on the next call instead of at
         // the next session.
         const live = ref.current;
+        // The tool LIST was decided at initialize, from the scopes of the token
+        // that opened the session. A later request on the same session may carry
+        // a narrower grant (a read-only token of the same person), and the list
+        // does not shrink by itself — so the scope is asked again here.
+        if (!live.scopes || !live.scopes.has(tool.scope)) {
+          throw new Error(`This connection was not granted the "${tool.scope}" scope.`);
+        }
         // Resolve first, then re-check the role AGAINST THAT ORG. `toolAvailable`
         // above answered for the best role anywhere in the connection, which is
         // not a permission to act in the org this call named.
@@ -272,7 +296,7 @@ function createMcpServer(principalRef) {
   for (const o of (principal.orgs && principal.orgs.length
     ? principal.orgs : [{ id: principal.orgId, name: principal.org.name }])) {
     registerOrgResources(server, { ...principal, orgId: o.id, org: { ...principal.org, ...o } },
-      multi ? ` (${o.name})` : '');
+      multi ? ` (${o.name})` : '', ref);
   }
   registerFlatResources(server);
 

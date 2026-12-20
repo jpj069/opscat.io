@@ -2,13 +2,16 @@
 const express = require('express');
 const crypto = require('crypto');
 const q = require('../db/shim');
-const { getSetting, getOrgSetting, listMemberships, getMembership } = require('../db');
+const { getSetting, getOrgSetting, listMemberships, getMembership, addMembership } = require('../db');
 const config = require('../config');
 const { now, sha256, verifyPassword, hashPassword, isEmail, isStr, httpError, isOrgId } = require('../util');
 const sec = require('../security');
 const orgAvatar = require('../lib/org-avatar');
 const edition = require('../edition');
 const mailer = require('../mailer');
+const plans = require('../plans');
+// the roles an invitation may carry — the same four the user routes accept
+const JOIN_ROLES = ['admin', 'cto', 'lead', 'analyst'];
 
 const { createRouteRegistrar } = require('../lib/route-schema');
 const { z } = require('zod');
@@ -52,6 +55,9 @@ router.post('/login', async (req, res) => {
     sec.audit(user ? user.id : null, 'login_failed', `${email} from ${ip}`);
     return httpError(res, 401, 'invalid credentials');
   }
+  // Only said to somebody who has just PROVEN the password, so it tells a
+  // stranger nothing about which addresses exist.
+  if (await sec.awaitingApproval(user.id)) return httpError(res, 403, 'your account is awaiting approval');
   const { sid, csrf } = await sec.createSession(user.id, req);
   sec.setSessionCookie(res, sid);
   sec.audit(user.id, 'login', ip);
@@ -67,7 +73,10 @@ router.post('/magic-link', async (req, res) => {
   const { email } = req.body || {};
   if (!isEmail(email)) return httpError(res, 400, 'valid email required');
   const user = await q.prepare('SELECT * FROM users WHERE email = ? AND active = 1').get(email.toLowerCase());
-  if (user && mailer.mailConfigured()) {
+  // An unapproved signup gets no link: a link is a session, and a pending
+  // account holds none. Silent like every other miss on this route.
+  const waiting = !!user && (await sec.awaitingApproval(user.id));
+  if (user && !waiting && mailer.mailConfigured()) {
     try {
       const token = crypto.randomBytes(32).toString('base64url');
       const t = now();
@@ -108,18 +117,46 @@ router.post('/magic-login', async (req, res) => {
   // one emailed link both see an unused token and both get a session — and for
   // purpose='invite' the activation runs twice off a link a mail scanner may
   // have prefetched. The UPDATE that changed no row belongs to the loser.
+  // A join invitation (lib/invites.js § sendJoinLink) is refused BEFORE the
+  // token is spent when the organization cannot take the member — gone,
+  // suspended, awaiting approval, or out of seats — so the link still works
+  // once the organization has room. Read-only checks; the claim below is still
+  // the only gate on "once".
+  let joinOrg = null;
+  if (row.purpose === 'join') {
+    joinOrg = row.org_id ? await q.prepare('SELECT * FROM organizations WHERE id = ?').get(row.org_id) : null;
+    if (!joinOrg || !sec.orgUsable(joinOrg) || !JOIN_ROLES.includes(row.role)) {
+      return httpError(res, 403, 'this invitation is no longer valid');
+    }
+    if (!(await getMembership(row.user_id, joinOrg.id))) {
+      const seats = await plans.checkLimit(joinOrg.id, joinOrg.plan, 'users');
+      if (!seats.ok) {
+        return httpError(res, 402, `${joinOrg.name} has no free seat right now — ask its admin, then open the link again`);
+      }
+    }
+  }
   const claimed = await q.prepare(
     'UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL').run(t, row.token_hash);
   if (claimed.changes !== 1) return httpError(res, 401, 'invalid or expired link');
   const user = await q.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(row.user_id);
   if (!user) return httpError(res, 401, 'account disabled');
-  const { sid, csrf } = await sec.createSession(user.id, req);
+  // The membership is created HERE, by the person it is about, and nowhere
+  // earlier. Before the approval check on purpose: somebody whose own signup is
+  // still waiting may accept an invitation into an organization that is not.
+  if (joinOrg && !(await getMembership(user.id, joinOrg.id))) {
+    await addMembership(user.id, joinOrg.id, row.role);
+    sec.audit(user.id, 'member_joined', `${user.email} (${row.role})`, joinOrg.id);
+  }
+  if (await sec.awaitingApproval(user.id)) return httpError(res, 403, 'your account is awaiting approval');
+  const { sid, csrf } = await sec.createSession(user.id, req, joinOrg ? joinOrg.id : null);
   sec.setSessionCookie(res, sid);
-  sec.audit(user.id, row.purpose === 'invite' ? 'invite_accepted' : 'login_magic_link', ip);
+  sec.audit(user.id, row.purpose === 'invite' ? 'invite_accepted'
+    : row.purpose === 'join' ? 'login_join_link' : 'login_magic_link', ip);
   // `invited` tells the app this was an activation, not a routine sign-in, so it
   // can offer "set a password" once. An offer, not a gate: the account works
   // passwordless, and a link they just proved they can read is how they get back in.
-  res.json({ user: publicUser(user), csrf, invited: row.purpose === 'invite' });
+  res.json({ user: publicUser(user), csrf, invited: row.purpose === 'invite',
+    ...(joinOrg ? { joined: joinOrg.name } : null) });
 });
 
 router.post('/logout', sec.requireSession, async (req, res) => {
@@ -226,6 +263,9 @@ router.get('/orgs', sec.requireSession, async (req, res) => {
   // the one hole the type gate cannot see.
   const orgs = await Promise.all((await listMemberships(req.user.id)).map(async (m) => ({
     orgId: m.org_id, name: m.name, slug: m.slug, plan: m.plan, role: m.role,
+    // 'pending' = created but not approved yet; the switcher shows it and
+    // cannot enter it. Anything else is not the member's business to see.
+    pending: m.status === 'pending',
     onboardingDone: getOrgSetting(m.org_id, 'onboarding_done', '1') === '1',
     // The switcher drew a fixed indigo gradient square for every org, so it
     // identified nothing. This is what an org actually looks like.
@@ -244,6 +284,14 @@ router.post('/switch-org', sec.requireSession, async (req, res) => {
   // Parenthesised: `!await f()` and `!(await f())` differ by punctuation, and one
   // of them is a guard that never fires. See db.js § memberships.
   if (!(await getMembership(req.user.id, orgId))) return httpError(res, 403, 'not a member of that organization');
+  // Refused here rather than left to requireSession: that would accept the
+  // switch and then quietly bounce the next request back to another org, so the
+  // switcher would show one organization and the page another.
+  const target = await q.prepare('SELECT status FROM organizations WHERE id = ?').get(orgId);
+  if (!sec.orgUsable(target) && !req.user.is_super_admin) {
+    return httpError(res, 403, target && target.status === 'pending'
+      ? 'that organization is waiting for approval' : 'that organization is suspended');
+  }
   await q.prepare('UPDATE sessions SET active_org_id = ? WHERE id = ?').run(orgId, req.session.id);
   sec.audit(req.user.id, 'org_switch', `org ${orgId}`, orgId);
   res.json({ ok: true, activeOrgId: orgId });

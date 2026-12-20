@@ -61,7 +61,10 @@ async function requireMcpAuth(req, res, next) {
   // with three orgs in a connection, one suspended account must not take the
   // other two offline. All of them suspended reads the same as no membership,
   // which is the answer below.
-  const usable = (await oauth.resolveOrgs(user.id, token)).filter((m) => m.status !== 'suspended');
+  // `=== 'active'`, not `!== 'suspended'`: the comparison was written when there
+  // were two states, and a third (`pending`, an unapproved signup) would have
+  // been served by default.
+  const usable = (await oauth.resolveOrgs(user.id, token)).filter((m) => m.status === 'active');
   if (!usable.length) {
     return challenge(res, 403, 'insufficient_scope', 'You are no longer a member of this organization.');
   }
