@@ -256,6 +256,7 @@ async function boot() {
     console.log('log store: postgres (CLICKHOUSE_URL unset)');
   }
   await seed();
+  await require('./lib/starter-rules').backfillStarterRules();   // before the engines can raise anything
   require('./engine/alerts').start();
   require('./engine/automations').start();
   require('./engine/scout').start();

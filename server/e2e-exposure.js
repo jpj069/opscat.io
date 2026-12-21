@@ -167,6 +167,22 @@ async function main() {
   chk('the open port that is NOT allowed raises host_port_exposed, naming port and process',
     ev.length === 1 && ev[0].target === `tcp/${OPEN_A}` && /api/.test(ev[0].description), JSON.stringify(ev));
 
+  // The same finding on a port a database lives on is critical, whatever the
+  // process is called (here, as on a container host, not by the database's name).
+  const DB_PORT = 27017;
+  await listen(DB_PORT);
+  const db = await newAgent('exp-db');
+  await agentPost(db, '/v1/agents/address', {});
+  await agentPost(db, '/v1/agents/inventory', { ports: [
+    { proto: 'tcp', addr: '0.0.0.0', port: DB_PORT, process: 'docker-proxy' }] });
+  await exposure.tick();
+  const sev = async (agent) => Number((await q.prepare("SELECT severity FROM events WHERE device = ? AND name = 'host_port_exposed'")
+    .get(agent.name)).severity);
+  chk('an open database port is critical and says which service it is, any other open port is not',
+    await sev(db) === 85 && /MongoDB/.test((await events(db))[0].description) && await sev(a) === 65
+    && !/never be open/.test(ev[0].description), `${await sev(db)} ${await sev(a)}`);
+  await q.prepare('DELETE FROM agents WHERE id = ?').run(db.id);      // the counts below are about exp-a
+
   // ── 4. not before its interval ───────────────────────────────────────────
   connections = 0;
   await exposure.tick();

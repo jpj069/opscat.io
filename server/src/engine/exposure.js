@@ -118,6 +118,20 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+/* Services that have no business facing the internet, whoever runs them: they
+ * hold the data, or hand out the machine, and several answer without a password
+ * by default. Open, they are critical (85) rather than "somebody should look"
+ * (65) — and that is what the starter alert rule mails about
+ * (lib/starter-rules.js). By port number, because the process name is what the
+ * host calls it (`docker-proxy`) and says nothing about what is behind it. */
+const DANGEROUS_PORTS = new Map([
+  [23, 'Telnet'], [445, 'SMB file sharing'], [1433, 'SQL Server'], [1521, 'Oracle'],
+  [2375, 'Docker API'], [2379, 'etcd'], [3306, 'MySQL'], [3389, 'Remote Desktop'], [5432, 'PostgreSQL'],
+  [5900, 'VNC'], [5984, 'CouchDB'], [6379, 'Redis'], [8123, 'ClickHouse'], [9042, 'Cassandra'],
+  [9200, 'Elasticsearch'], [9300, 'Elasticsearch'], [10250, 'Kubernetes kubelet'], [11211, 'Memcached'],
+  [27017, 'MongoDB'], [27018, 'MongoDB'], [27019, 'MongoDB'],
+]);
+
 /* Check one host and store the result. Returns the rows written, or null when
  * there was nothing to check (no usable address, or no inventory yet). */
 async function checkAgent(agent) {
@@ -169,10 +183,12 @@ async function checkAgent(agent) {
   const allowed = allowedPorts(agent.org_id, agent.exposure_allowed_ports);
   for (const r of rows) {
     if (!r.open || allowed.has(r.port)) continue;
+    const service = DANGEROUS_PORTS.get(r.port);
     await pipeline.ingestEvent({
-      name: 'host_port_exposed', device: agent.name, target: `tcp/${r.port}`, severity: 65,
+      name: 'host_port_exposed', device: agent.name, target: `tcp/${r.port}`, severity: service ? 85 : 65,
       description: `host_port_exposed tcp ${r.port}${r.process ? ` (${r.process})` : ''} on ${agent.name} `
-        + 'is reachable from the internet and is not on the allowed list',
+        + 'is reachable from the internet and is not on the allowed list'
+        + (service ? ` — port ${r.port} is normally ${service}, which should never be open to everyone` : ''),
     }, 'agents', false, agent.org_id);
   }
   return rows;
