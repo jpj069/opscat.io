@@ -561,6 +561,20 @@ export interface AlertRow {
   attempts?: AlertAttempt[];
 }
 
+/** Platform admin view: who has the mobile app connected. Never carries a device token. */
+export interface AppDevice { id: number; label: string; platform: string; environment: string; createdAt: number }
+export interface AppDeviceMember { userId: string; name: string; email: string; role: string; devices: AppDevice[] }
+export interface AppDevices { available: boolean; members: AppDeviceMember[] }
+/** One person in a fire drill: reached how, answered when. `ackSeconds` is null until they answer — never 0. */
+export interface FireDrillPerson {
+  userId: string; name: string; color: string | null; alertId: number; status: string;
+  channel: string | null; error: string | null; ackedAt: number | null; ackSeconds: number | null;
+}
+export interface FireDrill {
+  id: number; label: string; title: string; message: string | null; createdAt: number; endedAt: number | null;
+  createdBy: { id: string; name: string } | null; people: FireDrillPerson[];
+}
+
 export type ContactMethodKind = 'email' | 'ntfy' | 'telegram' | 'pushover' | 'sms' | 'voice' | 'push' | 'app';
 export interface ContactMethod {
   id: number; kind: ContactMethodKind; address: string; label: string;

@@ -1624,8 +1624,8 @@ export function CreateKeyModal({ onClose, onCreated, onSecret }:
         </Field>
         <div style={{ marginBottom: 10 }}>
           <span className="micro text-2xs">Scopes</span>
-          <div className="row" style={{ gap: 14, marginTop: 6 }}>
-            {['ingest', 'agent', 'probe', 'enroll'].map((s) => (
+          <div className="row row-wrap" style={{ gap: 14, marginTop: 6 }}>
+            {['ingest', 'agent', 'probe', 'enroll', 'approvals'].map((s) => (
               <label key={s} className="row text-sm" style={{ gap: 5, cursor: 'pointer' }}>
                 <input type="checkbox" checked={scopes.includes(s)} onChange={() => toggle(s)}
                   style={{ width: 'auto' }} />{s}
@@ -1636,6 +1636,12 @@ export function CreateKeyModal({ onClose, onCreated, onSecret }:
             <div className="text-xs text-text2" style={{ marginTop: 6 }}>
               enroll lets a provisioning script register new host agents (POST /v1/agents/enroll) and
               nothing else. It cannot read data or change an existing agent.
+            </div>
+          )}
+          {scopes.includes('approvals') && (
+            <div className="text-xs text-text2" style={{ marginTop: 6 }}>
+              approvals lets a pipeline ask for an approval of one commit (POST /v1/approvals) and poll it.
+              Only people can answer — with Face ID in the OpsCat app.
             </div>
           )}
         </div>

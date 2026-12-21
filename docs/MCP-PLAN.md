@@ -64,7 +64,8 @@ and switched clients by hand, for a boundary that was never a security property
 but a single column.
 
 So a connection now covers a SET of organizations: checkboxes, all pre-ticked,
-plus an opt-in for the ones joined later (`org_scope` = `list` | `all`). The
+plus an opt-in for the ones joined later (`org_scope` = `list` | `all`; pre-ticked
+only for the OpsCat app, and an unticked organization always wins over it). The
 objection is answered by making the argument impossible to get wrong rather than
 by removing it:
 

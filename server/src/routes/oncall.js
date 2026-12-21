@@ -617,11 +617,14 @@ route({
   description: 'Stops the whole chain for that subject, not just this alert row.',
   tags: ['On-Call'], auth: 'session',
   params: S.IdParam,
-  responses: { 200: S.AlertSchema, 404: S.ErrorResponse, 409: S.ErrorResponse },
+  responses: { 200: S.AlertSchema, 400: S.ErrorResponse, 404: S.ErrorResponse, 409: S.ErrorResponse },
 }, async ({ req }) => {
   const a = await qAlert.get(req.params.id, req.orgId);
   if (!a) throw new ApiProblem(404, 'alert not found');
   if (!['active', 'acked'].includes(a.status)) throw new ApiProblem(409, `alert is ${a.status}`);
+  // Cancelling goes by SUBJECT, and a drill's subject carries one alert per
+  // person: one participant dismissing theirs would silence everybody's.
+  if (a.subject_kind === 'drill') throw new ApiProblem(400, 'a fire drill is ended from the drills page, or acknowledged');
   await chain.cancelFor(req.orgId, a.subject_kind, a.subject_id, `canceled by ${req.user.name}`);
   sec.audit(req.user.id, 'alert_cancel', `alert ${a.id}`, req.orgId);
   return chain.view(await qAlert.get(a.id, req.orgId));
@@ -906,6 +909,111 @@ route({
   return { id };
 });
 
+// ---- who has the app -------------------------------------------------------
+// "Is the phone really connected?" had no answer for anyone but its owner: a
+// contact method belongs to a PERSON, so an admin rolling the app out saw
+// nothing. The list names the phone and never its token (a device token is a
+// bearer capability — whoever holds it and a provider key rings that phone).
+const qOrgMembers = q.prepare(`SELECT u.id, u.name, u.email, m.role
+  FROM memberships m JOIN users u ON u.id = m.user_id
+  WHERE m.org_id = ? AND u.active = 1 ORDER BY lower(u.name), u.email`);
+const qAppMethodsOfOrg = q.prepare(`SELECT c.* FROM contact_methods c
+  JOIN memberships m ON m.user_id = c.user_id
+  JOIN users u ON u.id = c.user_id
+  WHERE m.org_id = ? AND u.active = 1 AND c.kind = 'app' ORDER BY c.id`);
+
+function deviceOf(m) {
+  let d = null;
+  try { d = JSON.parse(contacts.decodeAddress(m) || 'null'); } catch { /* an unreadable row has no device */ }
+  return appPush.isDevice(d) ? d : null;
+}
+// One line on a lock screen. Control characters go: a newline in a title is a
+// second title, and nothing typed here should be able to draw one.
+const oneLine = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '');
+
+route({
+  method: 'get', path: '/app-devices',
+  summary: 'Who in this organization has the mobile app connected',
+  description: 'Every active member, with the phones they registered for notifications (possibly none). '
+    + 'A phone is named by its label and platform; its device token is never returned.',
+  tags: ['On-Call'], auth: 'session',
+  middleware: [sec.requireRole('admin')],
+  responses: { 200: S.AppDevicesResponse, 403: S.ErrorResponse },
+}, async ({ req }) => {
+  const byUser = new Map();
+  for (const m of await qAppMethodsOfOrg.all(req.orgId)) {
+    const d = deviceOf(m);
+    if (!d) continue;
+    if (!byUser.has(m.user_id)) byUser.set(m.user_id, []);
+    byUser.get(m.user_id).push({ id: m.id, label: m.label || 'OpsCat app', platform: d.platform, environment: d.environment, createdAt: m.created_at });
+  }
+  return {
+    available: appPush.available(),
+    members: (await qOrgMembers.all(req.orgId)).map((u) => ({
+      userId: u.id, name: u.name, email: u.email, role: u.role, devices: byUser.get(u.id) || [],
+    })),
+  };
+});
+
+// ---- fire drills ------------------------------------------------------------
+// "Does the phone ring, and how fast is it answered?" as a measured fact. A
+// drill is a REAL alert to the people named — it reaches them through their own
+// notification rules, appears in the app and is acknowledged like any other —
+// and one alert per person, so every acknowledgement has its own clock. It does
+// not escalate and it is not an incident: nothing public, nothing counted in
+// the on-call analytics.
+route({
+  method: 'get', path: '/drills',
+  summary: 'Recent fire drills, with who was reached and how fast they answered',
+  tags: ['On-Call'], auth: 'session',
+  middleware: [sec.requireRole('admin')],
+  responses: { 200: S.DrillListResponse, 403: S.ErrorResponse },
+}, async ({ req }) => chain.drills(req.orgId, 20));
+
+route({
+  method: 'post', path: '/drills',
+  summary: 'Start a fire drill: ring named members with a real alert',
+  description: 'Each member gets an alert of their own (so each answer is timed separately), delivered the way a '
+    + 'real page would be: their notification rules for high urgency, else every contact method, else their account '
+    + 'e-mail. Every channel says it is a drill. No escalation, and unanswered alerts end after an hour.',
+  tags: ['On-Call'], auth: 'session',
+  middleware: [sec.requireRole('admin')],
+  body: S.DrillBody,
+  successStatus: 201,
+  responses: { 201: S.DrillStarted, 400: S.ErrorResponse, 403: S.ErrorResponse, 404: S.ErrorResponse },
+}, async ({ req }) => {
+  const b = req.body || {};
+  const title = oneLine(b.title, 80) || 'Test alert';
+  const message = oneLine(b.message, 200);
+  const ids = Array.isArray(b.userIds) ? b.userIds : [];
+  if (!ids.length) throw new ApiProblem(400, 'choose at least one person');
+  if (ids.length > chain.MAX_DRILL_PEOPLE) throw new ApiProblem(400, `at most ${chain.MAX_DRILL_PEOPLE} people per drill`);
+  // Checked for ALL of them before anything is written: a drill that rings three
+  // people and then refuses the fourth has already happened.
+  for (const id of ids) {
+    // eslint-disable-next-line no-await-in-loop
+    if (!(await isMember(id, req.orgId))) throw new ApiProblem(404, 'member not found');
+  }
+  const r = await chain.raiseDrill(req.orgId, { title, message, userIds: ids, by: req.user.id });
+  if (r.error) throw new ApiProblem(400, r.error);
+  sec.audit(req.user.id, 'fire_drill', `drill=${r.drillId} people=${r.results.length} reached=${r.results.filter((x) => x.delivered).length}`, req.orgId);
+  return { id: r.drillId, results: r.results };
+});
+
+route({
+  method: 'post', path: '/drills/:id/end',
+  summary: 'End a fire drill: stop asking whoever has not answered',
+  tags: ['On-Call'], auth: 'session',
+  middleware: [sec.requireRole('admin')],
+  params: S.IdParam,
+  responses: { 200: S.OkResponse, 403: S.ErrorResponse, 404: S.ErrorResponse, 409: S.ErrorResponse },
+}, async ({ req }) => {
+  const r = await chain.endDrill(req.orgId, Number(req.params.id));
+  if (r.error) throw new ApiProblem(r.conflict ? 409 : 404, r.error);
+  sec.audit(req.user.id, 'fire_drill_end', `drill=${req.params.id}`, req.orgId);
+  return { ok: true };
+});
+
 // Send a test message through one of MY methods — the same path an alert takes,
 // so "it works" means the real thing works and not a second code path.
 route({
@@ -1017,7 +1125,7 @@ const qAttemptsInRange = q.prepare(`SELECT at.user_id, at.notified_at, at.via, a
   FROM alert_attempts at
   JOIN alerts a ON a.id = at.alert_id
   JOIN users u ON u.id = at.user_id
-  WHERE a.org_id = ? AND at.notified_at >= ?
+  WHERE a.org_id = ? AND at.notified_at >= ? AND a.subject_kind <> 'drill'
   ORDER BY at.notified_at DESC LIMIT ?`);
 
 route({
@@ -1054,15 +1162,15 @@ route({
   // Escalation. `escalated` counts an alert that ever left rung one — the
   // attempt rows are the evidence, since step_position on the alert row is only
   // where it STOPPED.
-  const raised = (await q.prepare('SELECT COUNT(*) c FROM alerts WHERE org_id = ? AND created_at >= ?')
+  const raised = (await q.prepare("SELECT COUNT(*) c FROM alerts WHERE org_id = ? AND created_at >= ? AND subject_kind <> 'drill'")
     .get(req.orgId, since)).c;
   const escalated = (await q.prepare(`SELECT COUNT(DISTINCT a.id) c FROM alerts a
     JOIN alert_attempts at ON at.alert_id = a.id
-    WHERE a.org_id = ? AND a.created_at >= ? AND (at.step_position > 0 OR at.round > 0)`)
+    WHERE a.org_id = ? AND a.created_at >= ? AND a.subject_kind <> 'drill' AND (at.step_position > 0 OR at.round > 0)`)
     .get(req.orgId, since)).c;
   const byStatus = {};
   for (const r of await q.prepare(`SELECT status, COUNT(*) c FROM alerts
-    WHERE org_id = ? AND created_at >= ? GROUP BY status`).all(req.orgId, since)) byStatus[r.status] = r.c;
+    WHERE org_id = ? AND created_at >= ? AND subject_kind <> 'drill' GROUP BY status`).all(req.orgId, since)) byStatus[r.status] = r.c;
 
   // Per person, folded in each person's OWN local time. A responder without a
   // timezone is counted in the zone of the schedule that reached them, and only

@@ -1,7 +1,8 @@
 // On-Call (docs/ONCALL-V1.md slices 1 and 2). Four tabs, all URL-bound:
 // Schedules (who has the duty), Policies (the escalation ladders), Alerts (what
 // is ringing, who was reached, who acknowledged) and My on-call (a person's own
-// contact methods — the only place an address is ever shown).
+// contact methods — the only place an address is ever shown). Admins get a
+// fifth: Fire drill — ring named people with a real alert and measure the answer.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useApp, useTab, useOverlayParam, useQueryState } from '../state';
 import { api, ApiError } from '../api';
@@ -11,20 +12,28 @@ import {
 } from '../format';
 import {
   Card, Button, PageHeader, Tabs, Modal, Flyout, Field, Input, HostInput, TableScroll, TableSkeleton,
-  StatusPill, Avatar, COL, DateTime, ListSkeleton,
+  StatusPill, Avatar, COL, DateTime, ListSkeleton, Textarea,
 } from '../ui';
 import { Select, MultiSelect } from '../Select';
 import { subscribe as subscribePush, supported as pushSupported, browserLabel } from '../push';
 import type {
   OnCallSchedule, OnCallTeam, TeamMember, ShiftSlice,
   EscalationPolicy, EscalationTargetKind, AlertRow, MyOnCall, ContactMethodKind,
+  AppDevices, FireDrill, FireDrillPerson,
 } from '../types';
 
 // Module scope: useQueryState memoises on this array.
 const ONCALL_KEYS = ['alerts'] as const;
 const TABS = [['schedules', 'Schedules'], ['policies', 'Policies'], ['alerts', 'Alerts'],
-  ['me', 'My on-call'], ['teams', 'Teams']] as const;
+  ['me', 'My on-call'], ['teams', 'Teams'], ['drills', 'Fire drill']] as const;
 type Tab = typeof TABS[number][0];
+// Person | Role | Phones | Registered
+const APP_COLS = [COL.text, COL.label, COL.textWide, COL.time].join(' ');
+// Drill | Started | By | Answered | Fastest | actions
+const DRILL_COLS = [COL.textWide, COL.time, COL.text, COL.label, COL.num, COL.actions].join(' ');
+// Person (+ reached via) | Status | Time to answer. Three tracks, so the TIME —
+// the number a drill exists for — is on screen in a 358px flyout on a phone.
+const DRILL_PEOPLE_COLS = [COL.text, COL.label, COL.num].join(' ');
 
 // Name | Timezone | On call now | Via | Team | actions
 const SCHED_COLS = [COL.text, COL.label, COL.text, COL.label, COL.label, COL.actionsWide].join(' ');
@@ -58,7 +67,11 @@ const viaLabel = (via: string | null) =>
 export default function OnCall() {
   const app = useApp();
   const canEdit = app.user ? app.user.role !== 'analyst' : false;
-  const [tab, setTab] = useTab(TABS.map((t) => t[0]) as readonly Tab[]);
+  // The server refuses the list below admin; a tab that only ever answers 403
+  // is a dead end, so it is not offered.
+  const isAdmin = app.user?.role === 'admin';
+  const tabs = useMemo(() => TABS.filter(([id]) => id !== 'drills' || isAdmin), [isAdmin]);
+  const [tab, setTab] = useTab(tabs.map((t) => t[0]) as readonly Tab[]);
 
   const [schedules, setSchedules] = useState<OnCallSchedule[] | null>(null);
   const [teams, setTeams] = useState<OnCallTeam[] | null>(null);
@@ -110,7 +123,7 @@ export default function OnCall() {
               { value: 'all', label: 'Everything' }]} />
         )}
       </PageHeader>
-      <Tabs tabs={TABS} value={tab} onChange={setTab} />
+      <Tabs tabs={tabs} value={tab} onChange={setTab} />
 
       {tab === 'schedules' && (
         <Card style={{ padding: 0 }}>
@@ -228,6 +241,8 @@ export default function OnCall() {
       )}
 
       {tab === 'me' && <MyOnCallTab />}
+
+      {tab === 'drills' && isAdmin && <FireDrillTab />}
 
       {tab === 'teams' && (
         <Card style={{ padding: 0 }}>
@@ -785,6 +800,254 @@ const METHOD_KINDS: [ContactMethodKind, string, string][] = [
   ['telegram', 'Telegram chat id', '-1001234567890'],
   ['pushover', 'Pushover user key', 'uQiRzpo4DXghDmr9…'],
 ];
+// ---- Fire drill (admin) ----------------------------------------------------
+// "Does the phone ring, and how fast is it answered?" as a measured fact. A
+// drill is a REAL alert per person — it reaches them the way a 03:00 page would
+// and is acknowledged the same way — so the time on this screen is the time it
+// would take. The list of connected phones sits underneath, because "why did
+// nothing arrive" starts with "is the app connected at all".
+const fmtAck = (s: number | null) =>
+  (s === null ? '—' : s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`);
+const drillStatus = (st: string): [string, string] =>
+  (st === 'resolved' ? ['Acknowledged', SEV.green] : st === 'active' ? ['Ringing', SEV.high]
+    : st === 'exhausted' ? ['Not answered', SEV.critical] : ['Ended', SEV.info]);
+const channelLabel = (c: string | null) => (c === null ? 'nothing delivered' : c === 'app' ? 'Mobile app' : c === 'email' ? 'E-mail' : c);
+
+function FireDrillTab() {
+  const [devices, setDevices] = useState<AppDevices | null>(null);
+  const [drills, setDrills] = useState<FireDrill[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [open, setOpen] = useOverlayParam('drill');
+  const load = useCallback(() => {
+    api.get<AppDevices>('/api/oncall/app-devices').then(setDevices)
+      .catch(() => setDevices({ available: false, members: [] }));
+    api.get<FireDrill[]>('/api/oncall/drills').then((d) => { setDrills(d); setFailed(false); })
+      .catch(() => { setDrills([]); setFailed(true); });
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  // While somebody is still being rung the answer can arrive any second; a
+  // screen that needs a reload to show it measures the admin's patience instead.
+  const ringing = !!drills?.some((d) => d.people.some((p) => p.status === 'active'));
+  useEffect(() => {
+    if (!ringing) return undefined;
+    const iv = setInterval(load, 4000);
+    return () => clearInterval(iv);
+  }, [ringing, load]);
+
+  const end = async (id: number) => {
+    try { await api.post(`/api/oncall/drills/${id}/end`, {}); } catch { /* already ended — the reload says so */ }
+    load();
+  };
+  const shown = drills?.find((d) => d.id === open) ?? null;
+  const connected = devices ? devices.members.filter((m) => m.devices.length > 0).length : null;
+
+  return (
+    <>
+      <Card>
+        <div className="row row-wrap" style={{ gap: 12, justifyContent: 'space-between', alignItems: 'flex-start' }}>
+          <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+            <div className="card-title" style={{ marginBottom: 4 }}>Fire drill</div>
+            <div className="text-sm text-text2">
+              Rings the people you pick with a real alert — on their phone, in the app, by whatever they
+              set up — and measures how long each takes to acknowledge. Every channel says it is a drill.
+              Nobody else is rung, and nothing is published.
+            </div>
+          </div>
+          <Button variant="primary" disabled={!devices} onClick={() => setStarting(true)}>Start fire drill</Button>
+        </div>
+        {failed && (
+          <div className="text-sm" style={{ color: SEV.critical, marginTop: 8 }}>The drills could not be loaded.</div>
+        )}
+      </Card>
+
+      <Card style={{ padding: 0 }}>
+        <TableScroll cols={DRILL_COLS} minWidth={760}>
+          <div className="tbl-head">
+            <span>Drill</span><span>Started</span><span>By</span><span>Answered</span><span>Fastest</span><span />
+          </div>
+          {!drills ? (
+            <TableSkeleton rows={3} />
+          ) : drills.length === 0 ? (
+            <div className="text-text3 text-sm" style={{ padding: 32, textAlign: 'center' }}>
+              no drill has been run yet
+            </div>
+          ) : drills.map((d) => {
+            const answered = d.people.filter((p) => p.ackSeconds !== null);
+            const live = d.people.some((p) => p.status === 'active');
+            const fastest = answered.length ? Math.min(...answered.map((p) => p.ackSeconds as number)) : null;
+            return (
+              <div key={d.id} className="tbl-row">
+                <button type="button" className="text-base font-semibold text-text0" onClick={() => setOpen(d.id)}
+                  title="Open the results" style={{ background: 'none', border: 'none', padding: 0, textAlign: 'left',
+                    cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                  {d.title}
+                </button>
+                <span className="mono text-xs text-text3">{fmtHistory(d.createdAt)}</span>
+                <span className="text-sm text-text2" style={{ overflow: 'hidden', textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap' }}>{d.createdBy?.name ?? '—'}</span>
+                <span className="text-sm" style={{ color: live ? SEV.high : SEV.info }}>
+                  {answered.length} of {d.people.length}{live ? ' · ringing' : ''}
+                </span>
+                <span className="mono text-sm text-text1">{fmtAck(fastest)}</span>
+                <span className="row" style={{ justifyContent: 'flex-end' }}>
+                  {/* Spent once nobody is being rung: the server answers 409 for the same reason. */}
+                  <Button size="sm" disabled={!live} onClick={() => end(d.id)}>{live ? 'End' : 'Ended'}</Button>
+                </span>
+              </div>
+            );
+          })}
+        </TableScroll>
+      </Card>
+
+      <Card>
+        <div className="card-title" style={{ marginBottom: 4 }}>Who has the mobile app connected</div>
+        <div className="text-sm text-text2">
+          A phone appears here once its owner has switched notifications on in the app.
+          {connected !== null && devices && <> {connected} of {devices.members.length} people have.</>}
+          {' '}Somebody without it is still rung in a drill — by e-mail, or whatever else they set up.
+        </div>
+        {devices && !devices.available && (
+          <div className="text-sm" style={{ color: SEV.high, marginTop: 8 }}>
+            This server cannot ring a phone yet, so nobody can register one.
+          </div>
+        )}
+      </Card>
+      <Card style={{ padding: 0 }}>
+        <TableScroll cols={APP_COLS} minWidth={560}>
+          <div className="tbl-head">
+            <span>Person</span><span>Role</span><span>Phones</span><span>Registered</span>
+          </div>
+          {!devices ? (
+            <TableSkeleton rows={4} />
+          ) : devices.members.length === 0 ? (
+            <div className="text-text3 text-sm" style={{ padding: 32, textAlign: 'center' }}>nobody to show</div>
+          ) : devices.members.map((m) => (
+            <div key={m.userId} className="tbl-row">
+              <span style={{ minWidth: 0 }}>
+                <span className="text-base font-semibold text-text0" style={{ display: 'block',
+                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.name || m.email}</span>
+                <span className="text-xs text-text3" style={{ display: 'block',
+                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.email}</span>
+              </span>
+              <span className="text-sm text-text2">{m.role}</span>
+              <span className="row row-wrap" style={{ gap: 6 }}>
+                {m.devices.length === 0
+                  ? <span className="text-sm text-text3">not connected</span>
+                  : m.devices.map((d) => (
+                    <StatusPill key={d.id} text={d.environment === 'sandbox' ? `${d.label} (dev build)` : d.label}
+                      color={SEV.info} />
+                  ))}
+              </span>
+              <span className="mono text-xs text-text3">
+                {m.devices.length ? fmtHistory(Math.max(...m.devices.map((d) => d.createdAt))) : '—'}
+              </span>
+            </div>
+          ))}
+        </TableScroll>
+      </Card>
+
+      {starting && devices && (
+        <FireDrillModal members={devices.members} onClose={() => setStarting(false)}
+          onStarted={(id) => { setStarting(false); load(); setOpen(id); }} />
+      )}
+      {open !== null && (
+        <Flyout title={shown ? shown.title : 'Fire drill'} onClose={() => setOpen(null)} width={600}
+          sub={shown ? `${shown.label} · started ${fmtDateTime(shown.createdAt)}${shown.createdBy ? ` by ${shown.createdBy.name}` : ''}` : undefined}>
+          {!drills ? <ListSkeleton rows={3} /> : !shown ? (
+            <div className="text-sm text-text3">This drill is not among the recent ones.</div>
+          ) : (
+            <>
+              {shown.message && <div className="text-sm text-text2" style={{ marginBottom: 12 }}>{shown.message}</div>}
+              <TableScroll cols={DRILL_PEOPLE_COLS} minWidth={300}>
+                <div className="tbl-head">
+                  <span>Person · reached via</span><span>Status</span><span>Time</span>
+                </div>
+                {shown.people.map((p: FireDrillPerson) => {
+                  const [text, color] = drillStatus(p.status);
+                  return (
+                    <div key={p.alertId} className="tbl-row">
+                      <span className="row" style={{ gap: 8, minWidth: 0 }}>
+                        <Avatar i={initials(p.name)} c={p.color ?? SEV.info} size={22} />
+                        <span style={{ minWidth: 0 }}>
+                          <span className="text-sm text-text1" style={{ display: 'block', overflow: 'hidden',
+                            textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
+                          <span className="text-xs" title={p.error ?? undefined} style={{ display: 'block',
+                            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                            color: p.channel ? 'var(--text3)' : SEV.critical }}>{channelLabel(p.channel)}</span>
+                        </span>
+                      </span>
+                      <StatusPill text={text} color={color} />
+                      <span className="mono text-sm text-text1">{fmtAck(p.ackSeconds)}</span>
+                    </div>
+                  );
+                })}
+              </TableScroll>
+              {shown.people.some((p) => !p.channel && p.error) && (
+                <div className="text-sm" style={{ color: SEV.critical, marginTop: 10, overflowWrap: 'anywhere' }}>
+                  {shown.people.filter((p) => !p.channel && p.error).map((p) => (
+                    <div key={p.alertId}>{p.name}: {p.error}</div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </Flyout>
+      )}
+    </>
+  );
+}
+
+function FireDrillModal({ members, onClose, onStarted }:
+  { members: AppDevices['members']; onClose: () => void; onStarted: (id: number) => void }) {
+  const [people, setPeople] = useState<string[]>([]);
+  const [title, setTitle] = useState('Test alert');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const start = async () => {
+    setBusy(true); setErr('');
+    try {
+      const r = await api.post<{ id: number }>('/api/oncall/drills',
+        { userIds: people, title: title.trim(), message: message.trim() });
+      onStarted(r.id);
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : 'The drill could not be started.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="Start fire drill" onClose={onClose} width={480}>
+      <div className="text-sm text-text2" style={{ marginBottom: 12 }}>
+        Everybody you pick is rung now, with a real alert that says it is a drill. It stops for each
+        person when they acknowledge, and for everybody after an hour.
+      </div>
+      <Field label="Who">
+        <MultiSelect title="People" value={people} onChange={setPeople}
+          options={members.map((m) => ({ value: m.userId,
+            label: `${m.name || m.email}${m.devices.length ? '' : ' (no app)'}` }))} />
+      </Field>
+      <Field label="Title">
+        <Input value={title} maxLength={80} onChange={(e) => setTitle(e.target.value)} />
+      </Field>
+      <Field label={`Message, optional (${message.length}/200)`}>
+        <Textarea value={message} rows={2} maxLength={200}
+          placeholder="e.g. Quarterly drill — please acknowledge."
+          onChange={(e) => setMessage(e.target.value)} />
+      </Field>
+      {err && <div className="text-sm" style={{ color: SEV.critical, marginBottom: 8 }}>{err}</div>}
+      <div className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
+        <Button onClick={onClose}>Cancel</Button>
+        {/* Select takes part in no form validation, so "nobody picked" is guarded here. */}
+        <Button variant="primary" onClick={start} disabled={busy || people.length === 0}>
+          {people.length > 1 ? `Ring ${people.length} people` : 'Ring'}</Button>
+      </div>
+    </Modal>
+  );
+}
+
 const kindLabel = (k: string) =>
   (k === 'push' ? 'Push' : k === 'app' ? 'Mobile app' : METHOD_KINDS.find(([v]) => v === k)?.[1] ?? k);
 const METERED = ['sms', 'voice'];

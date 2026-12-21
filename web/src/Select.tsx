@@ -427,7 +427,12 @@ export function MultiSelect({ value, onChange, options, title = 'Select', placeh
       <div id={id} className="sel-trigger sel-trigger-multi" aria-label={ariaLabel}
         ref={ref as React.RefObject<HTMLDivElement>} role="combobox" tabIndex={disabled ? -1 : 0}
         aria-haspopup="listbox" aria-expanded={open} aria-disabled={disabled}
-        onClick={() => { if (!disabled) setOpen(!open); }}
+        // preventDefault for the same reason the panel has it (see
+        // swallowLabelForwarding): this trigger is a DIV, so inside a Field the
+        // label forwards the click to its first labelable descendant — which, by
+        // the time the default action runs, is the first OPTION of the panel this
+        // very click just opened. Opening the picker silently toggled it.
+        onClick={(e) => { swallowLabelForwarding(e); if (!disabled) setOpen(!open); }}
         onKeyDown={disabled ? undefined : triggerKeys(open, setOpen)}>
         <span className="sel-pills">
           {chosen.length === 0 && <span className="sel-placeholder">{placeholder}</span>}

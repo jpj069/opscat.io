@@ -6,7 +6,7 @@
 const express = require('express');
 const q = require('../db/shim');
 const { getOrgSetting, getSetting } = require('../db');
-const { now, sha256, RateLimiter, clampInt, escapeHtml: esc, DEFAULT_ORG_ID } = require('../util');
+const { now, sha256, RateLimiter, clampInt, escapeHtml: esc, DEFAULT_ORG_ID, isOrgId } = require('../util');
 const { clientIp } = require('../security');
 const config = require('../config');
 
@@ -90,10 +90,27 @@ function gridPublished() {
   return (getSetting('vendor_grid_published') || process.env.OPSCAT_GRID_PUBLISHED || '0') === '1';
 }
 
-let gridCache = { ts: 0, data: null };
+/**
+ * Whose vendors the public grid shows. The platform org by default — which is
+ * where the catalog was subscribed — but the platform org is also an ops team's
+ * own workspace, and 223 status pages raising `vendor_incident` events there
+ * buried its real ones. `scripts/move-radar-vendors.js` moves the catalog into
+ * an organization of its own and writes this setting in the same transaction.
+ * A value that is not an org id is ignored rather than trusted: an empty grid is
+ * a visible failure, a grid read from the wrong tenant is not.
+ */
+function gridOrg() {
+  const v = getSetting('vendor_grid_org');
+  return isOrgId(v) ? v : DEFAULT_ORG_ID;
+}
+
+let gridCache = { ts: 0, org: null, data: null };
 async function gridData() {
   const t = now();
-  if (gridCache.data && t - gridCache.ts < 60000) return gridCache.data;
+  const org = gridOrg();
+  // Keyed by the org as well: a minute of the previous organization's grid after
+  // the setting changed is a minute of somebody else's vendors.
+  if (gridCache.data && gridCache.org === org && t - gridCache.ts < 60000) return gridCache.data;
   const reports = new Map((await q.prepare(
     'SELECT slug, COUNT(*) c FROM vendor_reports WHERE ts >= ? GROUP BY slug').all(t - 3600000))
     .map((r) => [r.slug, r.c]));
@@ -101,14 +118,14 @@ async function gridData() {
   const byVendorDays = new Map();
   for (const d of (await q.prepare(`SELECT d.vendor_id, d.day, d.worst, d.down_seconds
       FROM vendor_days d JOIN vendors v ON v.id = d.vendor_id
-      WHERE v.org_id = ? AND d.day >= ? ORDER BY d.day`).all(DEFAULT_ORG_ID, since))) {
+      WHERE v.org_id = ? AND d.day >= ? ORDER BY d.day`).all(org, since))) {
     if (!byVendorDays.has(d.vendor_id)) byVendorDays.set(d.vendor_id, []);
     byVendorDays.get(d.vendor_id).push(d);
   }
   const vendors = (await q.prepare(`SELECT v.id, v.slug, v.name, v.status, v.page_url, v.last_checked_at,
       (SELECT COUNT(*) FROM vendor_incidents i WHERE i.vendor_id = v.id AND i.resolved_at IS NULL) AS active
     FROM vendors v WHERE v.org_id = ? AND v.enabled = 1
-      AND v.slug NOT LIKE 'custom-%' ORDER BY v.name`).all(DEFAULT_ORG_ID))
+      AND v.slug NOT LIKE 'custom-%' ORDER BY v.name`).all(org))
     .map((v) => {
       const days = byVendorDays.get(v.id) || [];
       const totalDown = days.reduce((a, d) => a + d.down_seconds, 0);
@@ -126,7 +143,7 @@ async function gridData() {
     red: vendors.filter((v) => v.status === 'major').length,
   };
   const disrupted = vendors.filter((v) => ['degraded', 'partial', 'major'].includes(v.status)).length;
-  gridCache = { ts: t, data: { updatedAt: t, total: vendors.length, disrupted, counts, vendors } };
+  gridCache = { ts: t, org, data: { updatedAt: t, total: vendors.length, disrupted, counts, vendors } };
   return gridCache.data;
 }
 

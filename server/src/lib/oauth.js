@@ -25,7 +25,17 @@ const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 // The scopes a client may ask for. `read` is everything the UI can display;
 // `write` covers the mutating tools. Deliberately coarse — OpsCat has one tool
 // family, so per-family scopes would be noise (see docs/MCP-PLAN.md).
-const AVAILABLE_SCOPES = ['read', 'write'];
+//
+// `approve` is the exception, and it is not about a tool family: it lets a
+// client register a signing key and answer an approval with it
+// (routes/approvals.js). Whoever may register a key may answer in that
+// person's name, so it is granted only when a client ASKS for it (the OpsCat
+// app does), it is spelled out on the consent screen, a client registered
+// without naming scopes does not get it, and the discovery document does not
+// advertise it — a generic MCP client that requests "everything supported"
+// must not end up holding it.
+const AVAILABLE_SCOPES = ['read', 'write', 'approve'];
+const DEFAULT_SCOPES = ['read', 'write'];
 
 // How a grant names the organizations it covers. 'list' is the default and the
 // only one the consent screen picks unless the person asks for the other.
@@ -156,7 +166,7 @@ async function registerClient({ name, redirectUris, scopes }) {
     .filter((s) => AVAILABLE_SCOPES.includes(s));
   const clientId = tokens.mint('mcpClient', 16);
   await insClient.run(clientId, String(name || 'MCP client').slice(0, 120), JSON.stringify(uris),
-    (granted.length ? granted : AVAILABLE_SCOPES).join(','), now());
+    (granted.length ? granted : DEFAULT_SCOPES).join(','), now());
   return getClient(clientId);
 }
 
@@ -456,7 +466,7 @@ async function sweepClients(at, { limit = SWEEP_LIMIT } = {}) {
 }
 
 module.exports = {
-  AVAILABLE_SCOPES, ORG_SCOPES, ACCESS_TTL_MS, REFRESH_TTL_MS, GRACE_MS, grantOrgs, resolveOrgs,
+  AVAILABLE_SCOPES, DEFAULT_SCOPES, ORG_SCOPES, ACCESS_TTL_MS, REFRESH_TTL_MS, GRACE_MS, grantOrgs, resolveOrgs,
   registerClient, getClient, validRedirectUri,
   issueCode, consumeCode,
   issueTokens, rotateRefresh, verifyAccessToken, revokeToken, revokeGrant, listGrants,

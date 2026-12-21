@@ -788,6 +788,36 @@ async function main() {
   chk('…and does not take one from the client for a rule that never had it', !after12[3].quarantined, JSON.stringify(after12[3]));
   await setRules(DEFAULT_ORG_ID, []);
 
+  // ── the event list by band (what the app's "Critical 606" opens) ─────────
+  // The app counted its chips from the first 200 rows of a worst-first list, so
+  // "Critical 200 · High 0" while the overview said 606 and 304. A band is a
+  // severity range asked of the server, newest first inside it.
+  {
+    const ORG = newId();
+    await q.prepare(`INSERT INTO organizations (id, name, slug, plan, status, created_at) VALUES (?, 'Bands', 'bands-e2e', 'enterprise', 'active', ?)`).run(ORG, now());
+    const uid = (await q.prepare("SELECT id FROM users WHERE email = 'admin@e2e.test'").get()).id;
+    await q.prepare("INSERT INTO memberships (user_id, org_id, role, created_at) VALUES (?, ?, 'admin', ?)").run(uid, ORG, now());
+    const T = now();
+    const ev = (sev, ageMin, status = 'active') => q.prepare(`INSERT INTO events
+        (org_id, dedupe_key, name, device, ip, target, description, severity, hits, status, first_seen, last_seen)
+      VALUES (?, ?, 'band_e2e', 'd', NULL, NULL, 'x', ?, 1, ?, ?, ?)`)
+      .insert(ORG, `band:${sev}:${ageMin}:${status}`, sev, status, T - ageMin * 60000, T - ageMin * 60000).then(Number);
+    const old92 = await ev(92, 600);
+    const new85 = await ev(85, 1);
+    const high = await ev(65, 5);
+    await ev(81, 2, 'finished');
+    const list = async (qs) => (await (await fetch(`${BASE}/api/events?${qs}`, { headers: { cookie: sess.cookie, 'x-opscat-org': ORG } })).json());
+    const crit = await list('status=active&minSeverity=80&maxSeverity=100&order=recent');
+    chk('a band returns exactly its range, active only', Array.isArray(crit) && crit.length === 2 && crit.every((e) => e.severity >= 80), JSON.stringify(crit).slice(0, 200));
+    chk('…newest first inside the band (this morning\'s 85 above last week\'s 92)', crit[0]?.id === new85 && crit[1]?.id === old92);
+    const hi = await list('status=active&minSeverity=60&maxSeverity=79&order=recent');
+    chk('the next band down holds the 65 and nothing else', hi.length === 1 && hi[0].id === high);
+    const def = await list('status=active');
+    chk('without a band the list is unchanged: worst first', def[0]?.id === old92 && def.length === 3);
+    const junk = await list("status=active&order=severity;DROP&minSeverity=abc");
+    chk('a nonsense order or range falls back instead of failing', Array.isArray(junk) && junk.length === 3);
+  }
+
   report();
 }
 

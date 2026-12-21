@@ -341,6 +341,59 @@ const AppPushRegisterBody = z.object({
   label: handled({ type: 'string', maxLength: 40, default: 'OpsCat app', description: 'What the owner sees in their list, e.g. the phone\'s name.' }),
 });
 
+const AppDevicesResponse = z.object({
+  available: z.boolean().describe('False while this server can ring no phone at all.'),
+  members: z.array(z.object({
+    userId: z.string(),
+    name: z.string(),
+    email: z.string(),
+    role: z.string(),
+    devices: z.array(z.object({
+      id: z.number().int(),
+      label: z.string().describe('What the owner called the phone. The device token is never returned.'),
+      platform: z.string(),
+      environment: z.string(),
+      createdAt: z.number().int(),
+    })),
+  })),
+});
+
+const DrillBody = z.object({
+  userIds: handledRequired({ type: 'array', items: { type: 'string' }, description: 'Members to ring. Each gets an alert of their own.' }),
+  title: handled({ type: 'string', maxLength: 80, default: 'Test alert', description: 'What the alert is called. Every channel prefixes it with "Fire drill:".' }),
+  message: handled({ type: 'string', maxLength: 200, description: 'An optional line of text shown with the alert.' }),
+});
+
+const DrillStarted = z.object({
+  id: z.number().int(),
+  results: z.array(z.object({
+    userId: z.string(),
+    alertId: z.number().int(),
+    delivered: z.string().nullable().describe('The channel that took it at minute zero, or null when none did.'),
+  })),
+});
+
+const DrillListResponse = z.array(z.object({
+  id: z.number().int(),
+  label: z.string(),
+  title: z.string(),
+  message: z.string().nullable(),
+  createdAt: z.number().int(),
+  endedAt: z.number().int().nullable(),
+  createdBy: z.object({ id: z.string(), name: z.string() }).nullable(),
+  people: z.array(z.object({
+    userId: z.string(),
+    name: z.string(),
+    color: z.string().nullable(),
+    alertId: z.number().int(),
+    status: z.string().describe('active (still ringing) | resolved (acknowledged) | exhausted (not answered within the hour) | canceled (drill ended)'),
+    channel: z.string().nullable().describe('The channel that delivered it, or null.'),
+    error: z.string().nullable().describe('Why nothing was delivered, when nothing was.'),
+    ackedAt: z.number().int().nullable(),
+    ackSeconds: z.number().int().nullable().describe('Seconds from raising to acknowledging — what a drill measures.'),
+  })),
+}));
+
 const MethodTestResponse = z.object({
   ok: z.literal(true),
   latencyMs: z.number().int(),
@@ -423,7 +476,7 @@ module.exports = {
   AlertSchema, AlertListResponse, AlertsQuery, RaiseAlertBody, AlertSuppressed,
   MeResponse, MethodCreateBody, MethodCreated, VerifySentResponse, VerifyConfirmBody,
   PushKeyResponse, PushSubscribeBody, PushSubscribed, MethodTestResponse,
-  AppPushInfo, AppPushRegisterBody,
+  AppPushInfo, AppPushRegisterBody, AppDevicesResponse, DrillBody, DrillStarted, DrillListResponse,
   RulesBody, RulesWritten,
   OncallAnalyticsQuery, OncallAnalyticsResponse,
 };

@@ -74,7 +74,9 @@ origin (`/oauth/register` RFC 7591 · `/oauth/authorize` PKCE S256 only · `/oau
 (RFC 8414) and `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728, both forms).
 The consent screen carries **organization checkboxes** (migration 037): a connection
 covers a SET of organizations — all pre-ticked, plus an opt-in for the ones joined later
-(`org_scope` `list`|`all`). A connection covering one organization is unchanged and takes
+(`org_scope` `list`|`all`). That opt-in starts ticked for the OpsCat app (redirect
+`opscat://auth`) and for nobody else, and an organization the person unticks wins over it:
+the grant is then the ticked list. A connection covering one organization is unchanged and takes
 no org argument; covering several, **every tool takes a required `organization`** (the
 name — `opscat_list_organizations` reports the valid ones) and there is no default: a call
 naming none is refused rather than answered for whichever org sorts first. The stored set
@@ -240,6 +242,50 @@ curl -fsS https://opscat.example/v1/agents/enroll \
   -d '{"name":"web-01"}'
 ```
 
+## Approvals (`/v1`, API key scope `approvals`; `/api/approvals`, session)
+
+A pipeline asks whether ONE commit may go out; named people answer on their phone with
+Face ID. The answer is an Ed25519 signature by a key made on the phone — the server holds
+only the public half, so the web UI can show a request but nobody can answer one without
+the phone that holds the key.
+
+- `POST /v1/approvals` `{title, repo, commit, ref?, description?, required?, approvers?, ttlMinutes?}`
+  → `201 {id, status:'pending', required, approverCount, digest, expiresAt, …}`.
+  `commit` is the FULL SHA (40 or 64 hex). `approvers` are member e-mail addresses; left
+  out, they are the organization's admins, CTOs and leads. `required` (default 1) is
+  1..number of approvers. `ttlMinutes` 5..1440, default 60. The approvers' phones are
+  notified. `400` for a bad field, `429` when one key asks too often.
+- `GET /v1/approvals/:id` → `{status, approvals, denials, required, …}`. Poll until `status` is
+  no longer `pending`: `approved` (x of y said yes), `denied` (one no is enough — a veto),
+  `expired`, or `canceled`.
+- `POST /v1/approvals/:id/cancel` → withdraws a pending request (`409` once decided).
+- `GET /api/approvals?status=pending|all`, `GET /api/approvals/:id` — what a person sees,
+  with `canAnswer` and the votes so far.
+- `POST /api/approvals/keys` `{publicKey, label}` (32-byte Ed25519 public key, base64url),
+  `GET /api/approvals/keys`, `DELETE /api/approvals/keys/:id` (a lost phone).
+- Registering a key and answering need an **OAuth grant with the `approve` scope** — the
+  OpsCat app asks for it and the consent screen names it. Whoever may register a key may
+  answer in that person's name, so a browser session can read requests but not sign
+  (`403`), an API key gets nothing on `/api/approvals`, and a client that registers without
+  naming scopes is not given `approve` (it is not advertised in `scopes_supported` either).
+- `POST /api/approvals/:id/answer` `{decision:'approve'|'deny', keyId, signedAt, signature}`.
+  The signature covers `opscat-approval/1 \n origin \n requestId \n digest \n decision \n signedAt`;
+  the digest is sha256 over the request's shown fields (`server/src/lib/approvals.js`).
+  `400` for a wrong key, a bad signature or a `signedAt` more than five minutes off, `403`
+  for somebody who is not an approver, `409` once answered or decided.
+
+```sh
+# In a deploy job: ask, then wait for the answer.
+ID=$(curl -fsS https://opscat.example/v1/approvals -H "Authorization: Bearer $OPSCAT_APPROVALS_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "{\"title\":\"Deploy api\",\"repo\":\"$GITHUB_REPOSITORY\",\"ref\":\"$GITHUB_REF_NAME\",\"commit\":\"$GITHUB_SHA\",\"required\":2}" | jq -r .id)
+while :; do
+  S=$(curl -fsS https://opscat.example/v1/approvals/$ID -H "Authorization: Bearer $OPSCAT_APPROVALS_KEY" | jq -r .status)
+  [ "$S" = pending ] || break; sleep 10
+done
+[ "$S" = approved ] || { echo "deploy not approved: $S"; exit 1; }
+```
+
 ## Syslog collectors (`/v1`, API key scope `collector`)
 
 A collector runs in the customer's network, receives syslog and ships it here.
@@ -372,7 +418,9 @@ response schema. What follows is the reasoning behind them.
   - **Loud channels (slice 3).** `POST /api/oncall/me/methods` now accepts `sms` and `voice`; the number must be international format (`+4915112345678`) and is stored **encrypted**. `POST /api/oncall/me/methods/:id/verify` sends a six-digit code by SMS (hashed at rest, 15-minute TTL); `POST .../verify/confirm` `{code}` — a wrong code counts, five spend it (429), and an expired one is refused. **Verification is per organization** (migration 046): the code is bound to the organization it was sent through, a confirm in another one is a `400` that spends no try, and the number rings only in organizations that verified it. `GET /api/oncall/me` reports per method `verifiedAt` (in THIS organization, else `null`) and `verifiedElsewhere` (in another organization of the same person — the UI offers "Verify here"). An unverified sms/voice method is never used, and `blockedReason` uses the same words as the delivery log. `POST /api/oncall/me/methods/:id/test` sends a test through the REAL delivery path.
   - `GET /api/oncall/me/push-key` → the VAPID public key (stored once — regenerating it silently invalidates every browser). `POST /api/oncall/me/push` `{subscription, label}` registers a browser as a `push` contact method, encrypted at rest and deduped by endpoint. On iOS Safari a subscription cannot be created at all until the site is installed to the Home Screen.
   - **The mobile app as a contact method (kind `app`).** `GET /api/oncall/me/app-push` → `{available, platforms}` — asked by the app BEFORE its permission screen; `available` is false on a server with neither an Apple key nor a push relay (`OPSCAT_PUSH_RELAY_URL`). `POST /api/oncall/me/app-push` `{platform:'ios', token, environment?:'production'|'sandbox', label?}` → 201 `{id}`, or 200 `{id, already:true}` for a token that is already registered (the app calls it at every start); 400 for a malformed token and **400 while the server cannot deliver** — a method that takes a device and rings nothing is refused, not stored. The token is encrypted at rest and shown to its owner only as its label. Remove it with `DELETE /api/oncall/me/methods/:id` (the app does on sign-out). A notification carries `{title, body, alertId, orgId, server}`: what happened, the record and severity, and enough for a tap to open that alert — never the alert's free-text note.
-  - `POST /v1/push/relay` (hosted service only; 404 elsewhere) — `{device:{platform, token, environment}, notification:{title, body?, alertId?, orgId?, server?}}` → 200 `{ok:true}`, **410 `{gone:true}`** when Apple has retired the device (the sender deletes it), 502 with Apple's reason otherwise. No credential: the device token is the capability; rate-limited per sender and per device. This is how a self-hosted OpsCat reaches the app.
+  - **Who has the app (admin).** `GET /api/oncall/app-devices` → `{available, members:[{userId, name, email, role, devices:[{id, label, platform, environment, createdAt}]}]}` — every active member of the organization, with the phones they registered (possibly none); a device token is never returned.
+  - **Fire drills (admin).** `POST /api/oncall/drills` `{userIds, title?, message?}` rings the named members with a REAL alert — one alert per person, so each answer is timed on its own — delivered the way a page would be (their high-urgency notification rules, else every contact method, else the account e-mail). Every channel says it is a drill (`[OpsCat DRILL]`, "Fire drill: …", severity 60); it does not escalate, ignores maintenance windows and support hours, and is not counted in the on-call analytics → 201 `{id, results:[{userId, alertId, delivered}]}`. 404 if any id is not a member (nothing is rung), 400 for nobody. The alerts appear in `GET /api/oncall/alerts` with `subjectKind: 'drill'` and are acknowledged through the ordinary `POST /api/oncall/alerts/:id/ack`; an acknowledged drill alert ends at once (`resolved`), an unanswered one after an hour (`exhausted`). `GET /api/oncall/drills` → recent drills with `people:[{userId, name, alertId, status, channel, error, ackedAt, ackSeconds}]` — `ackSeconds` is null until answered, never 0. `POST /api/oncall/drills/:id/end` stops asking whoever has not answered (409 once ended). `POST /api/oncall/alerts/:id/cancel` refuses a drill alert: cancelling goes by subject and would silence everybody's.
+  - `POST /v1/push/relay` (hosted service only; 404 elsewhere) — `{device:{platform, token, environment}, notification:{title, body?, alertId?, orgId?, server?}}` → 200 `{ok:true}`, **410 `{gone:true}`** when Apple has retired the device (the sender deletes it), 502 with Apple's reason otherwise. No credential: the device token is the capability; rate-limited per sender and per device. This is how a self-hosted OpsCat reaches the app. A silent widget refresh is `notification:{kind:'refresh', orgId?, server?}` (no title): it goes to Apple as a background push and carries nothing else — any other field is dropped.
   - `GET /v/:token/twiml` and `GET /v/:token/ncco` answer the provider's call flow — speak the alert, then gather one digit — and **do not acknowledge**: the provider fetches them before the phone rings. `POST /v/:token/digits` (Twilio, form) and `POST /v/:token/digits-json` (Vonage) acknowledge only on the digit `1`. Twilio's request signature is verified when that provider is configured.
   - `GET/PUT /api/admin/telephony` (admin) — `{provider:'twilio'|'vonage'|'webhook'|'', account, secret, from, webhookUrl, priceSmsMicros, priceVoiceMicros}`. The secret is stored encrypted and **never returned**; GET reports `hasSecret` and `configured`. A `webhook` gateway receives `POST {source, kind:'sms'|'voice', to, text, ackUrl}` through `safeFetch` and may answer `{id, price}`.
   - Plan features **`sms`** and **`voice`** from `pro` up — the only two in On-Call. Everything else, including the whole escalation chain, is ungated on every tier and in the community edition. The check happens at SEND time against the alert's org, because a contact method belongs to the person and the same human may be on call for two orgs.
@@ -457,6 +505,18 @@ invalid". The org simply stops taking sign-ups; the answer stays the uniform `{o
 every other subscribe outcome gives, so the limit is not an enumeration signal either.
 It sits beside `MAX_PER_ORG` in `lib/subscribers.js`, which counts *every* row and is an
 abuse bound, not a commercial one.
+
+## Mobile-app crash reports (EE, cloud only, `/api/app`)
+
+The OpsCat mobile app keeps a report on the phone when it fails and sends it at the next
+start to the server it is signed in to. Only the cloud service mounts these routes; a
+self-hosted server answers 404 and the app drops its reports.
+
+| Method | Path | Auth | |
+|---|---|---|---|
+| POST | `/api/app/crashes` | session / OAuth | `{kind: 'fatal'\|'error'\|'render', message, stack?, screen?, platform: 'ios'\|'android', osVersion?, appVersion, build?, occurredAt}` → 201. Fields are cut (message 500, stack 8000, screen 120) and control characters removed; a time in the future is replaced by the arrival time. 400 on a missing field, 429 when one person sends too many (a crash loop). Kept 90 days. |
+| GET | `/api/app/crashes` | super-admin | Groups of the last 30 days: `{groups: [{fingerprint, latestId, kind, appVersion, message, count, users, firstSeen, lastSeen}]}`. The fingerprint is computed by the server. |
+| GET | `/api/app/crashes/:id` | super-admin | The newest 20 reports of the group report `:id` belongs to, with the sender's e-mail and organization. 404 for an unknown id. |
 
 ## Super-admin (EE, `/api/superadmin` — requires `is_super_admin`)
 

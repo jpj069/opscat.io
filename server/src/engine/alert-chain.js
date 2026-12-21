@@ -38,6 +38,7 @@ const config = require('../config');
 const pipeline = require('./pipeline');
 const oncall = require('./oncall');
 const alerts = require('./alerts');
+const widgetRefresh = require('../lib/widget-refresh');
 const timers = require('../lib/timers');
 const contacts = require('../lib/contacts');
 
@@ -47,6 +48,11 @@ const ACK_TTL_MS = 24 * 3600 * 1000;
 const SWEEP_MS = 5000;
 const MAX_STEPS = 10;
 const MAX_TARGET_USERS = 100;
+// A drill is loud enough to behave like the real thing on the phone (HIGH) and
+// never CRITICAL: the band is what a reader takes in first.
+const DRILL_SEVERITY = 60;
+const DRILL_TTL_MS = 60 * 60 * 1000;
+const MAX_DRILL_PEOPLE = 50;
 
 // ---- queries ---------------------------------------------------------------
 const q = {
@@ -95,6 +101,18 @@ const q = {
   schedule: store.prepare('SELECT * FROM schedules WHERE id = ? AND org_id = ?'),
   caseRow: store.prepare('SELECT * FROM cases WHERE id = ? AND org_id = ?'),
   incidentRow: store.prepare('SELECT * FROM incidents WHERE id = ? AND org_id = ?'),
+  drillRow: store.prepare('SELECT * FROM fire_drills WHERE id = ? AND org_id = ?'),
+  insDrill: store.prepare('INSERT INTO fire_drills (org_id, title, message, created_by, created_at) VALUES (?, ?, ?, ?, ?)'),
+  endDrill: store.prepare('UPDATE fire_drills SET ended_at = ? WHERE id = ? AND org_id = ? AND ended_at IS NULL'),
+  drills: store.prepare('SELECT * FROM fire_drills WHERE org_id = ? ORDER BY created_at DESC, id DESC LIMIT ?'),
+  drillAlerts: store.prepare(`SELECT a.*, t.user_id AS target_id, u.name AS target_name, u.color AS target_color
+    FROM alerts a
+    JOIN alert_attempts t ON t.alert_id = a.id
+    JOIN users u ON u.id = t.user_id
+    WHERE a.org_id = ? AND a.subject_kind = 'drill' AND a.subject_id = ? ORDER BY lower(u.name), a.id`),
+  drillDeliveries: store.prepare('SELECT channel, ok, error FROM notifications WHERE alert_id = ? ORDER BY id'),
+  staleDrills: store.prepare(`UPDATE alerts SET status = 'exhausted', ended_at = ?, end_reason = 'fire drill: not acknowledged'
+    WHERE subject_kind = 'drill' AND status = 'active' AND created_at < ?`),
   window: store.prepare(`SELECT name FROM maintenance_windows
     WHERE org_id = ? AND starts_at <= ? AND ends_at >= ? ORDER BY id LIMIT 1`),
 };
@@ -111,6 +129,15 @@ async function subjectOf(orgId, kind, id) {
     return { kind, id: c.id, label: `C-${1000 + c.id}`, severity: c.severity,
       title: `${c.name} on ${c.device}`, closed: c.status === 'closed',
       url: `${config.baseUrl}/app/cases` };
+  }
+  if (kind === 'drill') {
+    const d = await q.drillRow.get(id, orgId);
+    if (!d) return null;
+    // The title says what it is, on every channel: a rehearsal that reads like
+    // the real thing at 03:00 is how a drill costs somebody a night.
+    return { kind, id: d.id, label: `DRILL-${d.id}`, severity: DRILL_SEVERITY,
+      title: `Fire drill: ${d.title}`, closed: !!d.ended_at,
+      url: `${config.baseUrl}/app/oncall/drills` };
   }
   const i = await q.incidentRow.get(id, orgId);
   if (!i) return null;
@@ -132,13 +159,16 @@ function withinSupportHours(policy, at) {
 // ---- notification text -----------------------------------------------------
 function messageFor(alert, subject, step, token) {
   const sevLabel = alerts.severityLabel(subject.severity);
-  const title = `[OpsCat ${alert.urgency === 'high' ? 'ALERT' : 'notice'}] ${subject.label} ${subject.title}`;
+  const drill = subject.kind === 'drill';
+  const title = `[OpsCat ${drill ? 'DRILL' : alert.urgency === 'high' ? 'ALERT' : 'notice'}] ${subject.label} ${subject.title}`;
+  const escalation = drill ? 'none — this is a drill, nobody else is rung'
+    : `step ${step.position + 1}${alert.round ? `, pass ${alert.round + 1}` : ''}`;
   const lines = [
     subject.title,
     '',
     `Severity: ${subject.severity} (${sevLabel})`,
     `Urgency: ${alert.urgency}`,
-    `Escalation: step ${step.position + 1}${alert.round ? `, pass ${alert.round + 1}` : ''}`,
+    `Escalation: ${escalation}`,
   ];
   if (alert.message) lines.push('', alert.message);
   // The acknowledgement round-trip needs no app: a link is the lowest common
@@ -154,15 +184,17 @@ function messageFor(alert, subject, step, token) {
   const mail = {
     headline: subject.title,
     facts: [
-      { label: subject.kind === 'case' ? 'Case' : 'Incident', value: subject.label },
+      { label: drill ? 'Fire drill' : subject.kind === 'case' ? 'Case' : 'Incident', value: subject.label },
       { label: 'Urgency', value: alert.urgency },
-      { label: 'Escalation', value: `step ${step.position + 1}${alert.round ? `, pass ${alert.round + 1}` : ''}` },
+      { label: 'Escalation', value: escalation },
       { label: 'Note', value: alert.message || '' },
     ],
     primary: ackUrl ? { label: 'Acknowledge this alert', url: ackUrl }
       : { label: `Open ${subject.label}`, url: subject.url },
     secondary: ackUrl ? { label: `Open ${subject.label}`, url: subject.url } : null,
-    footer: ackUrl
+    footer: drill
+      ? 'This is a drill. Acknowledge it the way you would a real alert — the time it takes is what is being measured.'
+      : ackUrl
       ? 'Acknowledging stops the escalation. Opening the link asks you to confirm — '
         + 'a scanner that fetches it does not acknowledge on your behalf.'
       : 'You are on the escalation path for this alert.',
@@ -410,6 +442,7 @@ async function exhaust(alert, policy, steps) {
 
 async function end(alert, status, reason) {
   await q.end.run(status, now(), reason, alert.id);
+  widgetRefresh.poke(alert.org_id);
   await clock.cancel(alert.id);
   return q.alert.get(alert.id);
 }
@@ -459,6 +492,7 @@ async function raise(orgId, { subjectKind, subjectId, policyId, urgency, source,
   const id = Number(await q.insAlert.insert(orgId, subjectKind, subjectId, policyId, u,
     String(source || 'user'), message || null, at));
   await beginStep(await q.alert.get(id));
+  widgetRefresh.poke(orgId);
   return { alert: await q.alert.get(id) };
 }
 
@@ -472,6 +506,10 @@ async function ack(orgId, alertId, userId, how = 'api') {
   // The ack is a fact on the SUBJECT, caused by the alert (§3.6) — which is what
   // finally gives `case.unacked` a column to read and Analytics an MTTA.
   if (a.subject_kind === 'case') await require('../lib/cases').acknowledge(orgId, a.subject_id, userId);
+  // A drill has no subject that will ever close, so the acknowledgement IS the
+  // end of it: left as `acked` it would sit in the live list for good.
+  if (a.subject_kind === 'drill') await q.end.run('resolved', now(), 'fire drill acknowledged', a.id);
+  widgetRefresh.poke(orgId);
   return { alert: await q.alertOfOrg.get(a.id, orgId), how };
 }
 
@@ -534,6 +572,107 @@ async function sweep(at = now()) {
   for (const row of await clock.claimDue(100, at)) {
     try { await fire(row); } catch (err) { console.error('alert timer failed:', err.message); }
   }
+  // A drill nobody answered ends by itself. It has no ladder to run out of, so
+  // without this it would ring in the live list until somebody noticed.
+  await q.staleDrills.run(at, at - DRILL_TTL_MS);
+}
+
+// ---- fire drills -----------------------------------------------------------
+/**
+ * Ring named people on purpose, as a REAL alert: it reaches each person the way
+ * a 03:00 page would (their own notification rules, then their methods, then
+ * their account e-mail), it appears in the app, and it is acknowledged the same
+ * way — which is the only way "how fast is it answered" measures anything.
+ *
+ * One alert PER PERSON, so each acknowledgement has its own clock; a shared
+ * alert stops at the first ack and tells you about one person.
+ *
+ * What a drill deliberately does NOT do: escalate (there is no ladder — ringing
+ * the next rung for a rehearsal wakes people who were not asked), honour
+ * maintenance windows or support hours (somebody chose to ring these people
+ * now), or use delayed rules (only what fires at minute zero is rung).
+ */
+async function raiseDrill(orgId, { title, message, userIds, by, at = now() }) {
+  const people = [];
+  for (const id of [...new Set(userIds)].slice(0, MAX_DRILL_PEOPLE)) {
+    // eslint-disable-next-line no-await-in-loop
+    const u = await q.member.get(id, orgId);
+    if (!u) return { error: 'unknown member' };
+    people.push(u);
+  }
+  if (!people.length) return { error: 'nobody to ring' };
+  const drillId = Number(await q.insDrill.insert(orgId, title, message || null, by || null, at));
+  const subject = await subjectOf(orgId, 'drill', drillId);
+  const step = { position: 0 };
+  const results = [];
+  for (const user of people) {
+    /* eslint-disable no-await-in-loop */
+    const id = Number(await q.insAlert.insert(orgId, 'drill', drillId, null, 'high', `drill:${by || 'system'}`, message || null, at));
+    const alert = await q.alert.get(id);
+    await q.insAttempt.run(id, user.id, 0, 0, 'drill', at);
+    const token = await mintToken(id, user.id);
+    let delivered = null;
+    for (const p of (await planFor(user, 'high')).filter((x) => !x.delay_m)) {
+      try {
+        const r = await sendOne(alert, subject, user, { ...p, step }, token);
+        await logDelivery(alert, subject, p.kind, true, null, r && r.costMicros);
+        delivered = p.kind;
+        break;
+      } catch (err) {
+        await logDelivery(alert, subject, p.kind, false, String(err.message).slice(0, 300));
+      }
+    }
+    /* eslint-enable no-await-in-loop */
+    results.push({ userId: user.id, alertId: id, delivered });
+  }
+  widgetRefresh.poke(orgId);
+  return { drillId, results };
+}
+
+/** End a drill: whoever has not answered yet is no longer being asked. */
+async function endDrill(orgId, drillId) {
+  const d = await q.drillRow.get(drillId, orgId);
+  if (!d) return { error: 'unknown drill' };
+  const w = await q.endDrill.run(now(), drillId, orgId);
+  if (w.changes !== 1) return { error: 'drill already ended', conflict: true };
+  for (const a of await q.liveForSubject.all(orgId, 'drill', drillId)) {
+    // eslint-disable-next-line no-await-in-loop
+    await end(a, 'canceled', 'fire drill ended');
+  }
+  return { ok: true };
+}
+
+/** Recent drills with one line per person: reached how, answered when. */
+async function drills(orgId, limit = 20) {
+  const out = [];
+  for (const d of await q.drills.all(orgId, limit)) {
+    /* eslint-disable no-await-in-loop */
+    const by = d.created_by ? await q.user.get(d.created_by) : null;
+    const people = [];
+    for (const a of await q.drillAlerts.all(orgId, d.id)) {
+      const sent = await q.drillDeliveries.all(a.id);
+      const ok = sent.find((s) => s.ok);
+      const failed = sent.filter((s) => !s.ok);
+      people.push({
+        userId: a.target_id, name: a.target_name, color: a.target_color, alertId: a.id,
+        status: a.status,
+        // Named, because "delivered" on a drill is the whole question: which
+        // channel took it, or why none did.
+        channel: ok ? ok.channel : null,
+        error: ok ? null : (failed.length ? failed[failed.length - 1].error : 'nothing was sent'),
+        ackedAt: a.acked_at,
+        ackSeconds: a.acked_at ? Math.max(0, Math.round((a.acked_at - a.created_at) / 1000)) : null,
+      });
+    }
+    /* eslint-enable no-await-in-loop */
+    out.push({
+      id: d.id, label: `DRILL-${d.id}`, title: d.title, message: d.message,
+      createdAt: d.created_at, endedAt: d.ended_at,
+      createdBy: by ? { id: by.id, name: by.name } : null,
+      people,
+    });
+  }
+  return out;
 }
 
 // `sweep` is async now, so its rejection can no longer reach a caller: the boot
@@ -619,4 +758,5 @@ async function forSubject(orgId, kind, id) {
 module.exports = {
   start, sweep, raise, ack, ackByToken, tokenInfo, cancelFor, onSubjectClosed,
   view, forSubject, subjectOf, clock, ACK_TTL_MS,
+  raiseDrill, endDrill, drills, DRILL_TTL_MS, DRILL_SEVERITY, MAX_DRILL_PEOPLE,
 };

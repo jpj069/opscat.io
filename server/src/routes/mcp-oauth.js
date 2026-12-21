@@ -32,6 +32,8 @@ const { now, httpError, RateLimiter, isOrgId } = require('../util');
 const router = Router();
 
 const MCP_RESOURCE = `${config.baseUrl}/mcp`;
+// Where the consent page hands control back to the OpsCat mobile app (jpj069/opscat-mobile).
+const APP_REDIRECT = 'opscat://auth';
 const registerLimiter = new RateLimiter({ perMinute: 5, burst: 10 });
 const authorizeLimiter = new RateLimiter({ perMinute: 20, burst: 30 });
 const tokenLimiter = new RateLimiter({ perMinute: 60, burst: 60 });
@@ -109,7 +111,7 @@ router.get('/.well-known/oauth-authorization-server', (_req, res) => {
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: oauth.AVAILABLE_SCOPES,
+    scopes_supported: oauth.DEFAULT_SCOPES,
   });
 });
 
@@ -118,7 +120,7 @@ router.get(protectedResourceMetadataPaths(MCP_RESOURCE), (_req, res) => {
   res.json({
     resource: MCP_RESOURCE,
     authorization_servers: [config.baseUrl],
-    scopes_supported: oauth.AVAILABLE_SCOPES,
+    scopes_supported: oauth.DEFAULT_SCOPES,
     bearer_methods_supported: ['header'],
     resource_documentation: `${config.baseUrl}/mcp/llms.txt`,
   });
@@ -202,6 +204,7 @@ function renderPage(res, status, title, bodyHtml) {
 const SCOPE_COPY = {
   read: 'Read your events, cases, logs, checks, incidents and infrastructure',
   write: 'Acknowledge cases, publish incidents and run checks on your behalf',
+  approve: 'Approve or deny deploys in your name, signed with a key kept on this device behind Face ID',
 };
 
 router.get('/oauth/authorize', async (req, res) => {
@@ -264,17 +267,28 @@ router.get('/oauth/authorize', async (req, res) => {
   // control is unusable, and its selected state is invisible until you open it.
   // The "future" box is OFF by default and stays a separate decision — picking
   // organizations is the normal path, and a grant that silently grows is not.
+  //
+  // The exception is the OpsCat app: a person expects their own app to show the
+  // organization they joined yesterday, so for a client that is handed back to
+  // the app's scheme the box starts ticked — still visible, still theirs to
+  // untick. It is a SUGGESTION on this page and never a grant by itself: any
+  // program can register that redirect, so the POST below reads the box and
+  // not the client. It is offered with one membership too; without it, that
+  // person's app would never see their second organization.
+  const isApp = redirectUri === APP_REDIRECT;
+  const future = `<label class="future"><input type="checkbox" name="org_future" value="1"${isApp ? ' checked' : ''}>
+         <span><b>Include organizations I join later</b>
+         The list is then read from your memberships on every request.${memberships.length > 1
+    ? ' Untick an organization above and only the ticked ones are included.' : ''}</span></label>`;
   const orgBlock = memberships.length > 1
     ? `<label>Organizations</label>
        <div class="orgs">${memberships.map((m) =>
         `<label><input type="checkbox" name="org_id" value="${esc(m.org_id)}" checked>
           <span>${esc(m.name)}<span class="role">${esc(m.role)}</span></span></label>`).join('')}</div>
-       <label class="future"><input type="checkbox" name="org_future" value="1">
-         <span><b>Include organizations I join later</b>
-         The list is then read from your memberships on every request.</span></label>`
+       ${future}`
     : `<input type="hidden" name="org_id" value="${memberships[0].org_id}">
        <p>Connecting <b style="color:#c9d1d9">${esc(memberships[0].name)}</b> as
-       <b style="color:#c9d1d9">${esc(memberships[0].role)}</b>.</p>`;
+       <b style="color:#c9d1d9">${esc(memberships[0].role)}</b>.</p>${isApp ? future : ''}`;
 
   renderPage(res, 200, 'Authorize', `
     <h1>Connect ${esc(client.name)}</h1>
@@ -359,7 +373,11 @@ router.post('/oauth/authorize/consent', async (req, res) => {
   // reader key on. With `all` it is only a starting point — the real set is
   // resolved per request.
   const orgId = orgIds[0];
-  const orgScope = orgFuture ? 'all' : 'list';
+  // 'all' means every membership, including one the person just UNTICKED. So an
+  // unticked organization wins over the "later" box: the narrower reading of a
+  // contradictory form, and the only one that never grants what was taken away.
+  const mine = await listMemberships(ctx.user.id);
+  const orgScope = orgFuture && mine.every((m) => orgIds.includes(m.org_id)) ? 'all' : 'list';
   const code = await oauth.issueCode({
     clientId: t.c, userId: ctx.user.id, orgId, orgScope, orgIds, redirectUri: t.r,
     codeChallenge: t.ch, scopes: t.s, resource: t.res,

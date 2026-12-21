@@ -864,7 +864,7 @@ async function main() {
 
   // ── "include organizations I join later" ─────────────────────────────────
   const allClient = await mkClient('AllOrgs');
-  const all = await authorize(allClient, [org.id], true);
+  const all = await authorize(allClient, [org.id, ORG_C.id, ORG_D.id], true);
   const aMcp = (body2, extra = {}) => fetch(`${B}/mcp`, {
     method: 'POST', headers: { ...H, authorization: `Bearer ${all.tok.access_token}`, ...extra },
     body: JSON.stringify(body2),
@@ -879,7 +879,7 @@ async function main() {
     params: { name: 'opscat_list_organizations', arguments: {} },
   }, aS))) || { organizations: [] };
   const allBefore = await aList();
-  chk('an `all` grant covers every current membership, not just the box that was ticked',
+  chk('an `all` grant covers every current membership',
     allBefore.count === 3 && allBefore.organizations.some((o) => o.name === ORG_D.name),
     JSON.stringify(allBefore));
   const ORG_E = await mkOrg('Epsilon-mcp');
@@ -889,6 +889,40 @@ async function main() {
   // The `list` grant from earlier must NOT have grown the same way — that is the
   // whole difference between the two modes, and it is one column apart.
   chk('…while a `list` grant does not grow', !(await rList()).organizations.some((o) => o.name === ORG_E.name));
+
+  // An unticked organization beats the "later" box: `all` would hand over exactly
+  // the one the person just took away. (It used to, and a check here said so.)
+  const part = await authorize(await oauthLib.registerClient({ name: 'Partly', redirectUris: ['http://127.0.0.1:9999/cb'], scopes: ['read', 'write'] }), [org.id, ORG_C.id], true);
+  const scopeOf = async (tok) => q.prepare('SELECT org_scope, org_ids FROM oauth_tokens WHERE token_hash = ?')
+    .get(crypto.createHash('sha256').update(tok.access_token).digest('hex'));
+  const partRow = await scopeOf(part.tok);
+  chk('unticking an organization wins over "include later": the grant is the ticked list',
+    partRow.org_scope === 'list' && partRow.org_ids.includes(ORG_C.id) && !partRow.org_ids.includes(ORG_D.id), JSON.stringify(partRow));
+  const partMe = await fetch(`${B}/api/me`, { headers: { authorization: `Bearer ${part.tok.access_token}`, 'x-opscat-org': ORG_D.id } });
+  chk('…and the unticked organization answers 403 to that token', partMe.status === 403, `got ${partMe.status}`);
+
+  // ── the box is PRE-TICKED for the OpsCat app, and for nobody else ─────────
+  const consentPage = async (redirect) => {
+    // The name is anybody's to choose, so it must not decide: both say the same.
+    // Through the library, not the route: registration is limited to a burst of 10.
+    const c = await oauthLib.registerClient({ name: 'OpsCat Mobile', redirectUris: [redirect], scopes: ['read', 'write'] });
+    const u = new URL(`${B}/oauth/authorize`);
+    for (const [k2, v2] of Object.entries({ response_type: 'code', client_id: c.client_id, redirect_uri: redirect,
+      code_challenge: 'x'.repeat(43), code_challenge_method: 'S256', scope: 'read write', resource: `${config.baseUrl}/mcp` })) u.searchParams.set(k2, v2);
+    return (await fetch(u, { headers: { cookie } })).text();
+  };
+  const ticked = (h) => /name="org_future"[^>]*checked/.test(h);
+  const appPage = await consentPage('opscat://auth');
+  chk('the app\'s consent page has "Include organizations I join later" ticked, and visible', ticked(appPage) && appPage.includes('Include organizations I join later'));
+  const otherPage = await consentPage('http://127.0.0.1:9999/cb');
+  chk('…any other client\'s has it unticked, whatever it calls itself', otherPage.includes('name="org_future"') && !ticked(otherPage));
+  // One membership: the app still offers the box, everybody else still shows none.
+  const parked = (await q.prepare('SELECT org_id, role FROM memberships WHERE user_id = ? AND org_id != ?').all(user.id, org.id));
+  for (const m of parked) await removeMembership(user.id, m.org_id);
+  chk('with a single organization the app is offered it too — or its second one would never appear', ticked(await consentPage('opscat://auth')));
+  const lonePage = await consentPage('http://127.0.0.1:9999/cb');
+  chk('…and another client is not', lonePage.includes('name="ticket"') && !lonePage.includes('name="org_future"'));
+  for (const m of parked) await addMembership(user.id, m.org_id, m.role);
 
   // ── nothing left to act in ends the grant ────────────────────────────────
   for (const o of [org.id, ORG_C.id]) await removeMembership(user.id, o);

@@ -1186,6 +1186,81 @@ async function main() {
     longOne.incidents.length === 1 && longOne.incidents[0].title.length <= 300 && longOne.incidents[0].remoteId.length <= 300,
     `${longOne.incidents[0]?.title.length} / ${longOne.incidents[0]?.remoteId.length}`);
 
+  // ── the Radar catalog in an organization of its own (scripts/move-radar-vendors.js) ──
+  // The catalog used to live in the platform org, which is also an ops team's own
+  // workspace: 223 status pages raising vendor_incident events there buried its real
+  // events. The checks to keep are the ones about what the move must NOT touch.
+  {
+    const { moveRadarVendors } = require('./scripts/move-radar-vendors.js');
+    const { setSetting: setS } = require('./src/db');
+    const SRC = await mkOrg('Radar Source', 'enterprise');
+    const RADAR = await mkOrg('Radar Target', 'free');
+    const BYSTANDER = await mkOrg('Radar Bystander', 'free');
+    const comp = await mkComponent(SRC, 'Mirror');
+    const vA = await mkVendor(SRC, { slug: 'radar-a', feedUrl: 'https://203.0.113.70/a.json', componentId: comp });
+    const vB = await mkVendor(SRC, { slug: 'radar-b', feedUrl: 'https://203.0.113.70/b.json' });
+    const vMine = await mkVendor(SRC, { slug: 'custom-mine', feedUrl: 'https://203.0.113.70/c.json' });
+    await mkVendorIncidentFixture(vA);
+    const mkEv = (org, name) => q.prepare(`INSERT INTO events
+        (org_id, dedupe_key, name, device, ip, target, description, severity, hits, status, first_seen, last_seen)
+      VALUES (?, ?, ?, 'x', NULL, NULL, 'radar move', 85, 1, 'active', ?, ?)`)
+      .insert(org, `radar:${name}:${org}:${Math.random()}`, name, now(), now()).then(Number);
+    const evVendor = await mkEv(SRC, 'vendor_incident');
+    const evRecovered = await mkEv(SRC, 'vendor_recovered');
+    const evOwn = await mkEv(SRC, 'host_disk_high');
+    const evElsewhere = await mkEv(BYSTANDER, 'vendor_incident');
+    const caseId = Number(await q.prepare(`INSERT INTO cases (org_id, event_id, name, device, severity, status, opened_at)
+      VALUES (?, ?, 'vendor_incident', 'x', 85, 'open', ?)`).insert(SRC, evVendor, now()));
+    const orgOf = async (id) => (await q.prepare('SELECT org_id, component_id FROM vendors WHERE id = ?').get(id));
+    const evStatus = async (id) => (await q.prepare('SELECT status FROM events WHERE id = ?').get(id)).status;
+
+    const dry = await moveRadarVendors({ from: SRC, to: RADAR, dryRun: true });
+    chk('a dry run reports the plan (2 catalog vendors, 2 vendor events) and moves nothing',
+      dry.vendors === 2 && dry.eventsToFinish === 2 && (await orgOf(vA)).org_id === SRC && (await evStatus(evVendor)) === 'active', JSON.stringify(dry));
+    let refused = null;
+    try { await moveRadarVendors({ from: SRC, to: SRC }); } catch (e) { refused = e.message; }
+    chk('moving an organization onto itself is refused', /same organization/.test(refused || ''), refused);
+    refused = null;
+    try { await moveRadarVendors({ from: SRC, to: newId() }); } catch (e) { refused = e.message; }
+    chk('…and so is a target that does not exist', /no organization/.test(refused || ''), refused);
+    const clashV = await mkVendor(RADAR, { slug: 'radar-b', feedUrl: 'https://203.0.113.70/b.json' });
+    refused = null;
+    try { await moveRadarVendors({ from: SRC, to: RADAR }); } catch (e) { refused = e.message; }
+    chk('a slug the target already monitors refuses the WHOLE move — nothing half-moved',
+      /already monitors/.test(refused || '') && (await orgOf(vA)).org_id === SRC && (await evStatus(evVendor)) === 'active', refused);
+    await q.prepare('DELETE FROM vendors WHERE id = ?').run(clashV);
+
+    const r = await moveRadarVendors({ from: SRC, to: RADAR });
+    const a = await orgOf(vA);
+    chk('the catalog vendors move, with their history', a.org_id === RADAR && (await orgOf(vB)).org_id === RADAR
+      && (await incs(vA)).length === 1, JSON.stringify(r));
+    chk("…a status-page mirror onto the SOURCE org's component is cleared, not carried across", a.component_id === null);
+    chk("…the team's own custom vendor stays", (await orgOf(vMine)).org_id === SRC);
+    chk('the open vendor events are finished; the team\'s own event is untouched',
+      (await evStatus(evVendor)) === 'finished' && (await evStatus(evRecovered)) === 'finished' && (await evStatus(evOwn)) === 'active' && r.eventsFinished === 2);
+    chk('…another organization\'s vendor event is untouched', (await evStatus(evElsewhere)) === 'active');
+    const tl = await q.prepare("SELECT user_id, detail FROM event_timeline WHERE event_id = ? AND action = 'finish'").all(evVendor);
+    chk('…each says why in its history, attributed to the platform rather than a person',
+      tl.length === 1 && tl[0].user_id === null && /Radar Target/.test(tl[0].detail || ''), JSON.stringify(tl));
+    chk('…and its case is closed (no alert chain left running)',
+      (await q.prepare('SELECT status FROM cases WHERE id = ?').get(caseId)).status !== 'open');
+    const aud = await q.prepare("SELECT org_id FROM audit_log WHERE action = 'radar_vendors_moved'").all();
+    chk('one audit row in each of the two organizations', aud.length === 2 && aud.some((x) => x.org_id === SRC) && aud.some((x) => x.org_id === RADAR));
+    const again = await moveRadarVendors({ from: SRC, to: RADAR });
+    chk('a second run finds nothing left to move', again.vendors === 0 && again.eventsFinished === 0);
+
+    // The public grid reads the organization the setting names.
+    await setS('vendor_grid_published', '1');
+    const grid = async () => (await (await fetch(`${BASE}/api/public/vendor-grid`)).json()).vendors.map((v) => v.slug);
+    const after = await grid();
+    chk('the public grid now shows the moved catalog', after.includes('radar-a') && after.includes('radar-b'), after.join());
+    chk("…and never a custom vendor of any org", !after.includes('custom-mine'));
+    await setS('vendor_grid_org', 'not-an-org');
+    const fallback = await grid();
+    chk('a setting that is not an org id falls back to the platform org instead of being trusted', !fallback.includes('radar-a'), fallback.join());
+    await setS('vendor_grid_published', '0');
+  }
+
   report();
 }
 

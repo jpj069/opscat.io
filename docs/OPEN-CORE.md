@@ -57,7 +57,8 @@ deployments.
   when its operator sets `OPSCAT_PUSH_RELAY_URL`. Unset (the default) it contacts nobody
   and refuses to register a phone; set, the relay sees each alert's title and record label.
 - **Enterprise Edition** — `server/src/ee/**`, the super-admin / billing / oauth /
-  self-service-org (`routes/orgs.js`) routes, and the managed sensor fleet (superadmin
+  self-service-org (`routes/orgs.js`) routes, the mobile app's crash intake (`routes/app-crashes.js`,
+  read in the platform console, so cloud only), and the managed sensor fleet (superadmin
   fleet console + platform credentials). `server/e2e-signup.js` (the signup-approval
   harness) drives exactly those routes, so it is private with them. BYO-cloud provisioning (`server/src/providers/`,
   cloud credentials, the wizard) is Apache-2.0 core.

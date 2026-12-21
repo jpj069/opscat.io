@@ -119,6 +119,15 @@ const EventsQuery = z.object({
   status: handled({ type: 'string', enum: ['active', 'finished', 'downgraded', 'all'], default: 'active',
     description: 'Anything else falls back to active.' }),
   limit: clamped(1, 500, 200, 'Events to return.'),
+  // A band is a severity RANGE, and with one given the list is newest first: the
+  // worst-first order is what a mixed list needs, and inside one band it put a
+  // 92 from four months ago above an 85 from this morning. A client that shows
+  // "Critical: 606" must be able to ask for exactly those 606, not count the
+  // first 200 of everything.
+  minSeverity: clamped(0, 100, 0, 'Lowest severity to include.'),
+  maxSeverity: clamped(0, 100, 100, 'Highest severity to include.'),
+  order: handled({ type: 'string', enum: ['severity', 'recent'], default: 'severity',
+    description: 'severity = worst first (default); recent = last seen first.' }),
 });
 
 const EventDetailSchema = EventSchema.extend({

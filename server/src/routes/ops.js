@@ -15,6 +15,7 @@ const config = require('../config');
 const sec = require('../security');
 const tokens = require('../lib/tokens');
 const pipeline = require('../engine/pipeline');
+const widgetRefresh = require('../lib/widget-refresh');
 const inc = require('../lib/incidents');
 const cases = require('../lib/cases');
 const chain = require('../engine/alert-chain');
@@ -165,10 +166,13 @@ route({
   const status = ['active', 'finished', 'downgraded', 'all'].includes(req.query.status)
     ? req.query.status : 'active';
   const limit = clampInt(req.query.limit, 1, 500, 200);
-  const rows = status === 'all'
-    ? await store.prepare('SELECT * FROM events WHERE org_id = ? ORDER BY severity DESC, last_seen DESC LIMIT ?').all(req.orgId, limit)
-    : await store.prepare('SELECT * FROM events WHERE status = ? AND org_id = ? ORDER BY severity DESC, last_seen DESC LIMIT ?')
-        .all(status, req.orgId, limit);
+  const minSev = clampInt(req.query.minSeverity, 0, 100, 0);
+  const maxSev = clampInt(req.query.maxSeverity, 0, 100, 100);
+  // Two fixed statements, never an ORDER BY built from the request.
+  const order = req.query.order === 'recent' ? 'last_seen DESC, id DESC' : 'severity DESC, last_seen DESC';
+  const rows = await store.prepare(`SELECT * FROM events WHERE org_id = ? AND (? = 'all' OR status = ?)
+      AND severity BETWEEN ? AND ? ORDER BY ${order} LIMIT ?`)
+    .all(req.orgId, status, status, minSev, maxSev, limit);
   const sparks = await sparksFor(rows);
   return Promise.all(rows.map(async (e) => ({ ...(await publicEvent(e)), spark: sparks.get(e.id) })));
 });
@@ -279,6 +283,7 @@ route({
     // from now (docs/ONCALL-V1.md §5)
     await cases.closeForEvent(req.orgId, e.id, { at: t });
     await recordEvent(req.orgId, e.id, req.user.id, 'finish', null);
+    widgetRefresh.poke(req.orgId);
   } else if (action === 'downgrade') {
     if (e.severity <= 10) throw new ApiProblem(409, 'severity is already at the floor');
     const newSev = Math.max(10, e.severity - 25);
@@ -290,6 +295,7 @@ route({
       .run(newSev, e.id, req.orgId, e.severity);
     if (w.changes !== 1) throw new ApiProblem(409, 'severity changed while this was open — reload');
     await recordEvent(req.orgId, e.id, req.user.id, 'downgrade', `${e.severity} → ${newSev}`);
+    widgetRefresh.poke(req.orgId);
   } else if (action === 'assign') {
     const uid = req.body.userId || req.user.id;
     // awaited deliberately: `!aPromise` is `false`, so a missed await here does

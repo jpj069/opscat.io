@@ -36,6 +36,7 @@ app.use(require('./routes/public'));
 
 // open ingest surface (API-key / agent-token / probe-key auth)
 app.use('/v1', require('./routes/heartbeat')); // public ping, token-in-URL auth
+app.use('/v1', require('./routes/approvals').v1); // a pipeline asks for an approval (scope `approvals`)
 app.use('/v1', require('./routes/ingest'));
 // The push relay a self-hosted OpsCat reaches a phone through. EE: the module
 // holds the Apple sender and is absent from the community build, where there
@@ -140,6 +141,9 @@ app.get('/api/plans', (req, res) => res.json({
 try { app.use('/api/billing', require('./routes/billing')); } catch (e) { /* EE module absent */ }
 try { app.use('/api/superadmin', require('./routes/superadmin')); } catch (e) { /* EE module absent */ }
 try { app.use('/api/orgs', require('./routes/orgs')); } catch (e) { /* EE module absent */ }
+// Crash reports from the mobile app: read in the platform console, so cloud only
+// (routes/app-crashes.js says why). A self-hosted server answers 404 and the app drops them.
+if (edition.isCloud()) { try { app.use('/api/app', require('./routes/app-crashes')); } catch (e) { /* EE module absent */ } }
 
 // OpsCat Bridge (community core; the hosted cloud gates by plan): mounts
 // specific /api paths, everything else falls through to ops below.
@@ -152,7 +156,10 @@ app.use('/api/synthetics', require('./routes/synthetics'));
 app.use('/api/syslog', require('./routes/syslog'));
 app.use('/api/reputation', require('./routes/reputation'));
 app.use('/api/vendors', require('./routes/vendors'));
+app.use('/api/approvals', require('./routes/approvals').api);
 app.use('/api/oncall', require('./routes/oncall'));
+// The widgets on a phone show event counts by band: a loud event is worth a silent "look again".
+require('./engine/pipeline').on('event', require('./lib/widget-refresh').onEvent);
 app.use('/api', require('./routes/ops'));
 
 // --- static: marketing site at /, app SPA at /app ---

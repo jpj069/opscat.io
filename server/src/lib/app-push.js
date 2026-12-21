@@ -63,13 +63,15 @@ const dropMethod = q.prepare('DELETE FROM contact_methods WHERE id = ?');
  * server it came from, because one phone can be signed in to a self-hosted
  * server and the notification has to say which. Never the full message.
  */
-function notification({ title, body, alertId = null, orgId = null }) {
+function notification({ title, body, alertId = null, orgId = null, approvalId = null }) {
   return {
     title: String(title || 'OpsCat').slice(0, 200),
     body: String(body || '').slice(0, 300),
     alertId: Number.isInteger(alertId) ? alertId : null,
     orgId: orgId ? String(orgId) : null,
     server: config.baseUrl,
+    // Only when there is one: an approval request opens the approval, not an alert.
+    ...(Number.isInteger(approvalId) ? { approvalId } : {}),
   };
 }
 
@@ -118,4 +120,19 @@ async function send(device, payload, methodId = null) {
   }
 }
 
-module.exports = { PLATFORMS, ENVIRONMENTS, isDevice, transport, available, notification, send };
+/**
+ * A silent "look again" for the widgets (lib/widget-refresh.js). Carries no
+ * text: the organization it is about and the server, nothing a lock screen or
+ * a relay could read anything from.
+ */
+async function refresh(device, { orgId }, methodId = null) {
+  if (!isDevice(device)) throw new Error('app device is unreadable');
+  const how = transport();
+  if (!how) throw new Error('app push is not configured on this server (OPSCAT_PUSH_RELAY_URL)');
+  const note = { kind: 'refresh', orgId: orgId ? String(orgId) : null, server: config.baseUrl };
+  const out = how === 'direct' ? await direct.send(device, note) : await viaRelay(device, note);
+  if (out && out.gone && methodId) await dropMethod.run(methodId);
+  return out;
+}
+
+module.exports = { PLATFORMS, ENVIRONMENTS, isDevice, transport, available, notification, send, refresh };
