@@ -197,7 +197,8 @@ if (fs.existsSync(pub)) {
   app.get(['/app', '/app/*splat'], (req, res) => res.sendFile(appIndex));
 }
 if (wwwDir && fs.existsSync(wwwDir)) {
-  app.use(express.static(wwwDir, { maxAge: '1h', index: 'index.html' }));
+  // `extensions`: /privacy and /support are the addresses the App Store listing names.
+  app.use(express.static(wwwDir, { maxAge: '1h', index: 'index.html', extensions: ['html'] }));
   app.get('/', (req, res) => res.sendFile(path.join(wwwDir, 'index.html')));
 } else if (fs.existsSync(pub)) {
   app.get('/', (req, res) => res.redirect('/app'));

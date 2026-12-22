@@ -3,6 +3,21 @@
 What changed for the people who use OpsCat, newest first. Internal work is in the
 commit history; this file is for changes you can notice.
 
+## 2026-12-22
+
+### New: privacy, legal notice and support pages
+
+opscat.io now has a [privacy policy](https://opscat.io/privacy) in English and
+[German](https://opscat.io/datenschutz), a [legal notice](https://opscat.io/impressum)
+and a [support page](https://opscat.io/support). They also cover the OpsCat app
+for iPhone.
+
+### Changed: signing in from the app
+
+The sign-in page the iPhone app opens now offers your password or a sign-in link
+by e-mail. If you usually sign in with Google, Microsoft or GitHub, choose the
+sign-in link. In the browser nothing changes.
+
 ## 2026-12-21
 
 ### New: starter alert rules

@@ -164,6 +164,17 @@ function consumeNextParam(): string | null {
   return next;
 }
 
+// True while the sign-in was started by the OpsCat mobile app. There the page offers
+// existing accounts only: App Review asks for in-app account deletion wherever an app
+// can create an account (5.1.1(v)), and for an equivalent private login beside every
+// social one (4.8). Social sign-in stays where no mail can be sent, because a sign-in
+// link is what replaces it.
+function signingInFromApp(): boolean {
+  const next = sessionStorage.getItem(NEXT_KEY);
+  if (!isSafeNext(next)) return false;
+  return new URLSearchParams(next.split('?')[1] || '').get('redirect_uri') === 'opscat://auth';
+}
+
 export default function App() {
   const app = useApp();
   const [booting, setBooting] = useState(true);
@@ -246,6 +257,8 @@ function Login() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [auth, setAuth] = useState<AuthFlags>(NO_AUTH);
+  const [fromApp] = useState(signingInFromApp);
+  const social = (auth.google || auth.microsoft || auth.github) && !(fromApp && auth.mail);
 
   // public plans/auth flags
   useEffect(() => {
@@ -287,7 +300,7 @@ function Login() {
   const tabs: LoginMode[] = [
     'password' as LoginMode,
     ...(auth.mail ? ['magic' as LoginMode] : []),
-    ...(auth.signupsOpen ? ['signup' as LoginMode] : []),
+    ...(auth.signupsOpen && !fromApp ? ['signup' as LoginMode] : []),
   ];
   const tabLabel = (m: LoginMode) => m === 'password' ? 'Password' : m === 'magic' ? 'Magic Link'
     : auth.signupApproval ? 'Request access' : 'Sign up';
@@ -312,7 +325,9 @@ function Login() {
         setName(''); setOrgName('');
       } else {
         await api.post('/api/auth/magic-link', { email });
-        setMsg('If this address has an account, a sign-in link is on its way.');
+        setMsg(fromApp
+          ? 'If this address has an account, a sign-in link is on its way. Open it on this phone, then return to the app and sign in again.'
+          : 'If this address has an account, a sign-in link is on its way.');
       }
     } catch (ex) {
       setErr(ex instanceof ApiError ? ex.message : 'network error');
@@ -367,7 +382,7 @@ function Login() {
           {busy ? '…' : mode === 'password' ? 'Sign in' : mode === 'signup'
             ? (auth.signupApproval ? 'Request access' : 'Create account') : 'Send sign-in link'}
         </Button>
-        {(auth.google || auth.microsoft || auth.github) && (
+        {social && (
           <>
             <div className="row text-text3 text-xs" style={{ gap: 8, margin: '14px 0 12px'}}>
               <span style={{ flex: 1, height: 1, background: 'var(--bg3)' }} />
