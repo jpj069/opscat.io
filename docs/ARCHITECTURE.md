@@ -1915,7 +1915,8 @@ does; the card then drops the query and keeps the tab.
 
 ## Build identity (what `/api/version` answers)
 
-The deploy is `git pull && docker compose up -d --build` over SSH. For a long time
+The deploy is `git pull && docker compose up -d --build` on the host (pulled by a
+timer since 2026-12, pushed over SSH before that). For a long time
 nothing the running instance served could name the commit it was built from, so
 "is it deployed?" was answered two ways, both indirect: the GitHub job went green
 (a fact about GitHub, not about the container), or the served
